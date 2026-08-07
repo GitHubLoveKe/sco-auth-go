@@ -13,15 +13,16 @@
 
 ### 1.2 认证头
 
-公共 API 按客户端和 route profile 使用 cookie 或认证头。浏览器默认由服务端设置 `Secure; HttpOnly; SameSite` session cookie；原生/服务 SDK 才使用 Authorization bearer。两者都不能替代 route 所需的应用签名和 POTP。
+公共 API 按客户端类型使用且只使用一种 session credential：浏览器由同源 Gateway/BFF 设置 `__Host-`、`Secure; HttpOnly; SameSite` cookie，原生/服务 SDK 使用 Authorization bearer。同时出现 cookie 和 bearer 返回 `SCO-1007 ambiguous_request`。两者都不能替代 route 所需的应用签名和 POTP。
 
 ```text
 Cookie: __Host-sco_session=<opaque-session-token>
 Authorization: Bearer <opaque-session-token>
 SCO-Auth-Profile: <server-selected-profile>
+SCO-Auth-Policy-Version: <server-selected-version>
 SCO-Key-Id: <kid>
 SCO-Audience: <audience>
-SCO-POTP-Context: <token-context-id>
+SCO-POTP-Context: <potp-context-id>
 SCO-POTP: <fixed-length-dynamic-token>
 SCO-Challenge-Id: <challenge-id>
 SCO-Time-Step: <time-step>
@@ -32,11 +33,11 @@ Content-Digest: sha-256=:...:
 X-Request-Id: <caller-request-id>
 ```
 
-生产接口不得接受 query 中的 session token、POTP 或签名。客户端可以发送 `X-Request-Id` 作为关联 ID，但服务端必须校验长度/字符集，必要时重新生成，不能将其作为认证依据。认证头和 cookie 中的秘密必须进入日志脱敏清单。
+`SCO-Auth-Profile` 和 `SCO-Auth-Policy-Version` 只是 challenge 中服务端决定值的签名回显，不能由客户端选择 route policy。生产接口不得接受 query 中的 session token、POTP 或签名。客户端可以发送 `X-Request-Id` 作为关联 ID，但服务端必须校验长度/字符集，必要时重新生成，不能将其作为认证依据。认证头和 cookie 中的秘密必须进入日志脱敏清单。
 
 ### 1.3 成功和错误 envelope
 
-成功响应至少包含 `request_id`；有 session 或策略变化时附带过期时间和 `policy_version`。错误响应统一为：
+成功响应至少包含 `request_id`；有 session 或策略变化时附带过期时间和 `auth_policy_version`。错误响应统一为：
 
 ```json
 {
@@ -61,12 +62,14 @@ X-Request-Id: <caller-request-id>
 
 ## 2. Route profile 与公共接口
 
-静态前端资源（例如 `js`、`css`、`png`、字体）使用 `public-static`，不要求 session、签名或 POTP，并可以按缓存策略公开缓存。受保护的 `/api/**`、`/auth/**`、`/iam/**` 默认使用 `request-protected`；登录引导、首次 seed 下发和恢复接口使用 `login-bootstrap` 或 step-up profile。低风险 `signed-only` 只能由服务端 policy 显式配置，客户端不能通过缺少 POTP 头部自行降级。
+静态前端资源（例如 `js`、`css`、`png`、字体）使用 `public-static`，不要求 session、签名或 POTP，并可以按缓存策略公开缓存。受保护的 `/api/**`、`/auth/**`、`/iam/**` 默认使用 `request-protected`；challenge 发放、initial enrollment、登录、新 session seed 下发和恢复使用专门 bootstrap profile。低风险 `signed-only` 只能由服务端 policy 显式配置，客户端不能通过缺少 POTP 头部自行降级。
 
 | 方法 | 路径 | 作用 | 认证 |
 | --- | --- | --- | --- |
 | GET | `/.well-known/sco` | 获取版本、算法、传输和 endpoint 能力 | 无，但必须通过可信 TLS issuer |
-| POST | `/v1/auth/challenges` | 创建 login/request/POTP/step-up/rotation challenge | 按 purpose/profile 决定 |
+| POST | `/v1/auth/challenges` | 创建 login/request/POTP/step-up/rotation/seed-confirm challenge | 匿名 bootstrap 或 session + `challenge-issue` |
+| POST | `/v1/auth/enrollment-transactions` | 以 primary identity/invite/admin approval 创建首次 credential enrollment transaction | `initial-enrollment` |
+| POST | `/v1/auth/enrollment-transactions/{id}/confirm` | 用新 P-256 key PoP 激活首个 application credential | enrollment transaction + new key proof |
 | POST | `/v1/auth/login` | 使用 primary identity、P-256 proof 登录并创建 session/context | `login-bootstrap` |
 | POST | `/v1/auth/sessions/refresh` | 轮换并刷新 session | 当前 session + P-256 signature + POTP proof |
 | GET | `/v1/auth/sessions/current` | 查询当前 session 的非敏感状态 | session + P-256 signature + POTP proof |
@@ -75,10 +78,12 @@ X-Request-Id: <caller-request-id>
 | POST | `/v1/auth/credentials/{kid}/confirm` | 完成新 key 的 proof-of-possession | 新 key proof + 原 credential/step-up |
 | POST | `/v1/auth/credentials/{kid}/rotate` | 发起或确认 key 轮换 | 原 key + 新 key |
 | POST | `/v1/auth/credentials/{kid}/revoke` | 撤销 credential | 当前强认证/管理员 |
-| POST | `/v1/auth/otp/enroll` | 创建独立 user-POTP factor 和一次性 enrollment secret | 强认证 |
+| POST | `/v1/auth/user-potp/enroll` | 创建独立 `UserPotpFactor` 和一次性 enrollment secret | 强认证 |
 | POST | `/v1/auth/step-up/verify` | 验证独立 user-POTP 并签发动作级 step-up token | session + user challenge |
-| POST | `/v1/auth/potp/provision` | 补发或确认 POTP context；仅在 login 响应未下发时使用 | 强认证 + 一次性 provision |
-| POST | `/v1/auth/potp/rotate` | 轮换 POTP context/seed | 当前证书 + 用户 step-up（按策略） |
+| POST | `/v1/auth/potp/confirm` | 用 pending seed + P-256 proof 激活 login/rotation context；不返回 seed | session + `seed-confirm` challenge |
+| POST | `/v1/auth/potp/rotate` | 创建新 POTP generation 并在该 transaction 响应中返回新 seed | current request proof + user-POTP（按策略） |
+| POST | `/v1/auth/recovery-transactions` | 以 recovery code、外部 IdP 或管理员批准创建恢复 transaction | `login-bootstrap` + recovery policy |
+| POST | `/v1/auth/recovery-transactions/{id}/confirm` | 撤销旧材料并登记新 credential/factor | recovery transaction + new proof |
 | POST | `/internal/v1/auth/verify` | 网关验证请求并返回 authenticated/step-up/deny | 内部 mTLS/服务身份 |
 | POST | `/internal/v1/auth/introspect` | 受控查询 session/credential 状态 | 内部 mTLS/服务身份 |
 
@@ -90,7 +95,9 @@ X-Request-Id: <caller-request-id>
 
 ### 3.1 `POST /v1/auth/challenges`
 
-请求必须声明 purpose 和上下文。`request`/`POTP` purpose 至少包含 method、authority、path、`token_context_id` 和 body digest；服务端不能让客户端先拿到一个“对所有请求通用”的 challenge。
+请求必须声明 purpose 和目标上下文。`request` purpose 至少包含 method、authority、path、RFC 9421 `@query` component、`potp_context_id` 和 RFC 9530 `Content-Digest`；服务端不能让客户端先拿到一个“对所有请求通用”的 challenge。
+
+`purpose=login|initial-enrollment` 不要求 session，但必须泛化响应并限流。`purpose=request|step-up|key-rotation|seed-confirm` 使用 `challenge-issue`：要求有效 session，浏览器再校验 CSRF token 和 Origin；它不要求尚未签发的目标 challenge/POTP。服务端根据 route 决定 profile、audience 和 auth policy version。
 
 响应包含：
 
@@ -101,6 +108,8 @@ X-Request-Id: <caller-request-id>
   "challenge": "base64url...",
   "purpose": "request",
   "audience": "orders-api",
+  "authentication_profile": "request-protected",
+  "auth_policy_version": "auth-policy-42",
   "expires_at": "2026-08-07T12:00:45Z",
   "server_time": "2026-08-07T12:00:00Z",
   "time_step": 58765440,
@@ -108,7 +117,7 @@ X-Request-Id: <caller-request-id>
     "name": "sco-http-rfc9421-p256-1",
     "algorithm": "ecdsa-p256-sha256",
     "signature_encoding": "p1363-raw-64",
-    "covered_components": ["@method", "@authority", "@path", "@query", "content-digest", "sco-key-id", "sco-challenge-id", "sco-challenge", "sco-audience", "sco-potp"]
+    "covered_components": ["@method", "@authority", "@path", "@query", "content-digest", "content-type", "content-encoding", "sco-auth-profile", "sco-auth-policy-version", "sco-key-id", "sco-audience", "sco-potp-context", "sco-challenge-id", "sco-challenge", "sco-time-step", "sco-potp"]
   },
   "potp_profile": "SCO-POTP-OCRA/1"
 }
@@ -116,24 +125,35 @@ X-Request-Id: <caller-request-id>
 
 挑战接口应按 purpose、subject、IP 和 audience 限流。对匿名 login challenge 不返回账号存在性信息。
 
-### 3.2 `POST /v1/auth/login`
+### 3.2 Initial Credential Enrollment
+
+`POST /v1/auth/enrollment-transactions` 先验证 primary identity，并按策略要求 invite code、管理员批准或 recovery/user-POTP；返回短 TTL 的 `enrollment_transaction_id` 和新 key challenge。`POST .../{id}/confirm` 提交 P-256 public JWK/SPKI thumbprint 和新私钥 PoP。服务端信任来自 enrollment transaction，而不是新 key 的自签名；transaction 成功后原子消费。
+
+native/service 的 mTLS CSR 是该 transaction 的可选第二 credential，CAM 签发后与独立 application signing credential 绑定。所有重试必须使用同一 `Idempotency-Key + public-key/CSR thumbprint`。
+
+### 3.3 `POST /v1/auth/login`
 
 请求需要包含：
 
 - `tenant` 或可验证的 issuer context。
 - 用户名/账号标识和 primary identity 结果，或外部 `IdentityProvider` 的一次性断言。
-- P-256 公钥/credential 引用、`kid`、算法和公钥 thumbprint；native/service mTLS 证书按 profile 提供。
+- 已登记 P-256 credential 的 `kid` 和公钥 thumbprint；native/service mTLS 证书按 profile 另行提供。
 - login challenge 及 RFC 9421 签名。
+- `login_transaction_id` 和 `Idempotency-Key`。
 
-成功响应包含 `sid`、subject 非敏感 ID、认证级别和过期信息；浏览器 session 通过 HttpOnly cookie 设置，原生/服务 SDK 可通过受保护响应体接收 opaque token。首次强认证成功时，响应可以一次性包含当前 session context 的 POTP seed；响应必须 `no-store`，且 seed 只在 pending context 的一次 provision 窗口内出现。普通 login、refresh、普通 API 和重复 provision 不返回 seed。用户-POTP enrollment、POTP rotation 和 recovery 必须有独立状态与审计。
+每个成功 login transaction 都创建新 session 和独立 POTP context。响应包含 `sid`、认证级别、过期信息和 `potp_provision`（`potp_context_id`、generation、seed version、pending seed、provision ID、confirm endpoint/expiry）；浏览器通过同源 Gateway/BFF 设置 HttpOnly cookie，native/service 通过受保护响应体接收 opaque token。响应必须 `no-store`。pending TTL 内同一 transaction 的安全重试返回同一结果；refresh、普通 API、已有 session re-auth 和 confirm 不返回 seed。
 
-若 seed 响应经过不应读取 seed 的 TLS 终止点，必须使用 client-to-SCO 端到端 TLS 或 HPKE 封装；不能依赖普通网关 header 传递 seed。
+v1 将受控 TLS termination Gateway 纳入 seed 信任边界，要求不缓存、不记录且内部使用 mTLS；不信任 Gateway 的部署必须让 seed 响应 TLS passthrough/直通 SCO。HPKE 不复用 signing key，只有定义独立 recipient-key profile 后才能启用。
 
-### 3.3 `POST /v1/auth/sessions/refresh`
+### 3.4 `POST /v1/auth/potp/confirm`
+
+confirm 使用 `purpose=seed-confirm` challenge、session、pending seed OCRA response 和 P-256 signature，服务端只从 session 派生 context/version，成功后原子置 active；响应不返回 seed。超时或未知结果使 pending session/context 到期撤销，客户端重新 login，不补发旧 seed。
+
+### 3.5 `POST /v1/auth/sessions/refresh`
 
 refresh 要求当前 session 未过 absolute expiry，且使用 active P-256 application credential 和 POTP context 完成 route 要求的 proof。响应轮换 cookie/token 并使旧 token 进入 reuse detection，不重复下发 seed。客户端收到网络超时后不能假设旧 token 仍有效，应调用受控的 session 状态查询或重新登录。
 
-### 3.4 `POST /internal/v1/auth/verify`
+### 3.6 `POST /internal/v1/auth/verify`
 
 这是网关与 SCO 之间的最小验证契约。内部请求由网关生成，至少包含：
 
@@ -142,6 +162,7 @@ refresh 要求当前 session 未过 absolute expiry，且使用 active P-256 app
   "request_id": "req_01...",
   "route": {
     "authentication_profile": "request-protected",
+    "auth_policy_version": "auth-policy-42",
     "audience": "orders-api",
     "resource": "orders",
     "action": "create"
@@ -151,18 +172,24 @@ refresh 要求当前 session 未过 absolute expiry，且使用 active P-256 app
     "scheme": "https",
     "authority": "api.example.com",
     "path": "/v1/orders",
-    "query": "status=open",
-    "content_digest": "sha-256=:...:"
+    "query_component": "?status=open",
+    "content_digest": "sha-256=:...:",
+    "content_type": "application/json",
+    "content_encoding": "identity"
   },
   "forwarded_auth": {
+    "session_credential_source": "cookie",
     "session_token": "cookie-or-bearer-value",
     "signature_input": "...",
     "signature": "...",
     "key_id": "...",
     "potp_context_id": "ptc_123",
+    "potp_generation": 3,
+    "seed_version": 3,
     "potp": "...",
     "challenge_id": "...",
-    "challenge": "..."
+    "challenge": "...",
+    "time_step": 58765440
   },
   "transport": {
     "tls": true,
@@ -189,16 +216,16 @@ refresh 要求当前 session 未过 absolute expiry，且使用 active P-256 app
   "authentication": "valid",
   "subject": {"id": "sub_123", "tenant_id": "tenant_a"},
   "session": {"id": "sid_123", "auth_level": "p256+potp+primary-auth"},
-  "token_context": {"id": "ptc_123", "generation": 3},
+  "potp_context": {"id": "ptc_123", "generation": 3},
   "claims": {"subject_type": "user"},
   "auth_policy_version": "auth-policy-42",
   "expires_at": "2026-08-07T12:30:00Z"
 }
 ```
 
-`resource/action` 可以由网关同时传给外部授权层，但 SCO 不据此维护业务权限。`gateway_attestation` 绑定 rewrite 前的外部请求；如果内部 mTLS 已提供同等通道绑定，可按 profile 省略独立 signature，但不能依赖客户端 `X-Forwarded-*` 重建原请求。`claims` 只包含最小认证上下文，不返回业务角色作为授权结论。内部接口必须使用 mTLS、服务身份授权和网络隔离；不能暴露为普通公网 endpoint。
+`resource/action` 可以由网关同时传给外部授权层，但 SCO 不据此维护业务权限。Gateway 必须同时使用内部 mTLS 和 signed `gateway_attestation` 绑定 rewrite 前请求；v1 不省略 envelope signature，也不只传“客户端已验签”布尔值。SCO 根据服务端 session 派生 credential/context/version，重建 RFC 9421 signature base 并执行最终验签。`claims` 只包含最小认证上下文，不返回业务角色作为授权结论。内部接口不能暴露为普通公网 endpoint。
 
-### 3.5 `POST /v1/auth/step-up/verify`
+### 3.7 `POST /v1/auth/step-up/verify`
 
 请求包含当前 session、user-POTP challenge、独立 factor response、`purpose`、资源和动作。成功后返回：
 
@@ -213,20 +240,25 @@ refresh 要求当前 session 未过 absolute expiry，且使用 active P-256 app
 
 step-up token 只能使用一次，必须与当前 `sid`、subject、资源、动作和 expiry 匹配，不能作为普通 bearer session 使用。长字符串由认证器/SDK 生成，不把它当作用户需要长期记忆的密码。
 
+### 3.8 Recovery Transactions
+
+`POST /v1/auth/recovery-transactions` 通过一次性 recovery code、外部 IdP 强认证或管理员批准建立短 TTL transaction；对匿名调用方使用泛化响应。confirm 请求必须提交新 P-256 key PoP，必要时提交新 user-POTP factor enrollment。成功后先撤销丢失 credential、session/context/factor，再激活新材料并产生高优先级审计/通知。旧私钥、旧 seed 和旧 recovery code永不返回。
+
 ## 4. 网关集成契约
 
 ### 4.1 Nginx `auth_request`
 
 - 认证子请求使用内部 mTLS 或本机受保护 socket。
-- 子请求需要把实际 method、规范化 path/query、route audience 和 body digest 传给 SCO。
-- `auth_request` 默认不转发完整 body；大 body 场景必须由边缘计算并验证 `Content-Digest`，或使用专用校验模块。
+- 子请求需要把 rewrite 前 RFC 9421 method/authority/path/query component、route profile/audience/policy version 和实际 RFC 9530 content digest 传给 SCO。
+- `auth_request` 默认不转发完整 content；边缘必须严格解析唯一 `sha-256` `Content-Digest`，对 transfer framing 去除后、Content-Encoding 解码前的 message content bytes 验证，并签名 `Content-Type`/`Content-Encoding`。无法验证则拒绝。
+- Gateway 只做请求捕获和 TLS/mTLS 预检；SCO 使用完整 forwarded signature fields 做最终 P-256/OCRA 验证。
 - SCO 返回 `2xx` 才表示认证通过；`401` 透传 `WWW-Authenticate`，`403` 仅表示认证策略/step-up 拒绝。业务授权由后续网关/业务授权层单独决定；其他认证错误按 fail-closed 处理。
 - 成功响应头只允许白名单字段复制到下游，且先清理客户端同名头。
 
 ### 4.2 APISIX 外部认证/插件
 
 - 插件读取路由声明的 audience/resource/action，不从客户端 header 取得授权目标。
-- 插件调用 `/internal/v1/auth/verify`，并传递真实请求摘要和可信 mTLS 信息。
+- 插件调用 `/internal/v1/auth/verify`，通过内部 mTLS + signed envelope 传递真实请求 components、完整客户端 signature fields 和可信 mTLS 信息。
 - 不缓存一次性 challenge 的消费结果；如缓存 session 基础状态，必须设置短 TTL、撤销传播上限和高风险路由例外。
 - 插件超时或 SCO 不可用时，受保护路由返回 `503` 或 `401`，不能静默放行。
 
@@ -240,7 +272,7 @@ X-SCO-Tenant-Id
 X-SCO-Session-Id
 X-SCO-Key-Id
 X-SCO-Auth-Level
-X-SCO-Policy-Version
+X-SCO-Auth-Policy-Version
 X-SCO-Request-Id
 ```
 
@@ -280,7 +312,7 @@ X-SCO-Request-Id
 | `SCO-1109` | 401 | `key_not_acceptable` | key ID、算法或公钥不符合策略 | 否 |
 | `SCO-1110` | 401 | `potp_required` | 缺少请求级 POTP 动态 token | 是，先获取 POTP challenge |
 | `SCO-1111` | 401 | `potp_invalid` | POTP 计算值、编码或绑定上下文错误 | 否，重新计算 |
-| `SCO-1112` | 401 | `potp_context_invalid` | context 不存在、过期、撤销或与证书/session 不匹配 | 否，重新 provision/登录 |
+| `SCO-1112` | 401 | `potp_context_invalid` | context 不存在、过期、撤销或与 credential/session 不匹配 | 否，rotate 或重新登录 |
 | `SCO-1113` | 401 | `potp_replayed` | POTP 对应 challenge/context 已消费 | 是，但不能原样重放 |
 | `SCO-1114` | 400 | `potp_format_invalid` | 长度、字符集或最低熵 profile 不符合 | 否 |
 | `SCO-1115` | 401 | `potp_time_window_expired` | OCRA time step 或 challenge 有效期超限 | 是，获取新 challenge 后重算 |
@@ -311,13 +343,15 @@ X-SCO-Request-Id
 | `SCO-1306` | 400 | `public_key_invalid` | 公钥编码、曲线或参数非法 | 否 |
 | `SCO-1307` | 401 | `certificate_invalid` | client certificate 链、SAN、EKU 或有效期失败 | 否 |
 | `SCO-1308` | 401 | `certificate_binding_mismatch` | 证书与 credential/session 不匹配 | 否 |
-| `SCO-1310` | 403 | `potp_provision_not_allowed` | 当前认证级别不允许 provision seed | 否 |
-| `SCO-1311` | 409 | `potp_provision_already_consumed` | 一次性 provision secret 已使用 | 否 |
+| `SCO-1310` | 403 | `potp_context_creation_not_allowed` | 当前认证级别不允许创建/rotate seed | 否 |
+| `SCO-1311` | 409 | `potp_confirmation_already_consumed` | seed confirm challenge/provision ID 已使用 | 否 |
 | `SCO-1312` | 409 | `potp_context_rotation_conflict` | context generation 并发冲突 | 是，重新读取状态 |
+| `SCO-1313` | 410 | `potp_confirmation_expired` | pending session/context 的确认窗口已过期 | 否，重新登录 |
 | `SCO-1320` | 400 | `csr_invalid` | CSR 编码、签名或请求用途非法 | 否 |
-| `SCO-1321` | 401 | `enrollment_code_invalid` | 请求码不存在、过期、撤销或用途不匹配 | 否 |
+| `SCO-1321` | 401 | `enrollment_transaction_invalid` | enrollment transaction 不存在、过期、撤销或用途不匹配 | 否 |
 | `SCO-1322` | 503 | `certificate_issuer_unavailable` | CAM/PKI 暂不可用 | 是，仅可用同一 enrollment transaction/idempotency key 重试 |
 | `SCO-1323` | 409 | `certificate_activation_pending` | 证书已签发但尚未完成客户端确认 | 是，完成 activation |
+| `SCO-1324` | 202 | `certificate_revocation_pending` | SCO 已本地阻断，CAM 吊销/feed 发布仍在重试 | 是，查询状态；认证已拒绝 |
 
 ### 5.5 Primary auth 和 OTP 错误 `SCO-14xx/15xx`
 
@@ -334,6 +368,8 @@ X-SCO-Request-Id
 | `SCO-1408` | 409 | `user_potp_rotation_conflict` | user factor 轮换并发或版本冲突 | 是，重新读取状态 |
 | `SCO-1409` | 401 | `recovery_required` | 需要恢复流程或恢复码 | 否 |
 | `SCO-1410` | 401 | `user_potp_factor_invalid` | user-POTP factor 不存在、撤销或不匹配 | 否 |
+
+在未认证 login/initial-enrollment/recovery 流程中，`account_locked`、`user_potp_locked`、账号不存在和 factor 不存在统一对外映射为 `SCO-1400 primary_auth_failed`；细分 code 只允许在已认证控制面或受控审计中返回，避免账号/factor 枚举。
 
 ### 5.6 传输、认证策略和限流错误 `SCO-16xx/20xx/30xx`
 

@@ -8,9 +8,9 @@ SDK 负责把安全协议正确封装起来，不让业务方自行拼接 OCRA�
 
 ```text
 sco-client
-  +-- sco-protocol       discovery、challenge、RFC 9421 profile
+  +-- sco-protocol       discovery、enrollment、challenge、RFC 9421 profile
   +-- sco-crypto         P-256 metadata、签名和 body digest
-  +-- sco-potp           OCRA/POTP context、seed provision、rotation
+  +-- sco-potp           OCRA/POTP context、seed provision/confirm、rotation
   +-- sco-user-potp      user-POTP、step-up 和 recovery
   +-- sco-identity       IdentityProvider SPI、一次性 primary auth
   +-- sco-session        cookie/bearer、refresh、撤销状态
@@ -29,12 +29,12 @@ sco-client
 | `CertificateProvider` | 提供 CAM client certificate 和 private-key handle | 不自动信任未知 CA；证书和 key 在本地安全存储 |
 | `Signer` | 对 SDK 生成的 RFC 9421 profile 输入签名 | 固定 P-256/P1363 编码，调用方不能覆盖关键字段 |
 | `DynamicTokenProvider` | 保存 session POTP seed/context，按 challenge 生成 OCRA response | seed 不导出给普通业务；校验 generation/context 绑定 |
-| `UserOtpProvider` | 保存独立 user-POTP factor，生成 step-up response | 不复用设备 seed；长字符串由认证器/SDK 生成 |
+| `UserPotpProvider` | 保存独立 user-POTP factor，生成 step-up response | 不复用设备 seed；长字符串由认证器/SDK 生成 |
 | `IdentityProvider` | 提供一次性 local/LDAP/OIDC primary auth 结果 | 不在 SDK 配置中长期保存密码或 access token |
 | `Transport` | HTTPS、可选 mTLS、代理、超时、连接池 | 默认验证服务端证书；生产拒绝 HTTP |
 | `SessionStore` | 保存 cookie/bearer 引用和过期 metadata | 浏览器优先让 HttpOnly cookie 由浏览器管理 |
 | `Clock` | 协议时间和 server time offset | 可注入测试时钟，生产不能被业务任意改写 |
-| `AuthClient` | discovery、login、provision、challenge、proof、refresh、logout | 统一返回结构化错误和安全事件 |
+| `AuthClient` | discovery、enrollment、login、seed-confirm、challenge、proof、refresh、logout | 统一返回结构化错误和安全事件 |
 | `RetryPolicy` | 判断 challenge/网络错误是否可重试 | 未知提交结果的非幂等请求不自动重放 |
 
 ## 2. SDK 高层行为
@@ -47,40 +47,42 @@ SDK 启动按顺序：
 2. 获取并校验 discovery，只接受配置的可信 issuer。
 3. 协商 `SCO/1`、`SCO-POTP-OCRA/1` 和 `ecdsa-p256-sha256`；拒绝未知或弱算法。
 4. 加载/生成 P-256 application credential，并校验 `kid`、thumbprint 和登记状态。
-5. 只有 native/service 的 mTLS profile 才加载 CAM client certificate；浏览器不因为缺少 client certificate 自动失败。
+5. 只有 native/service 的 mTLS profile 才加载 CAM client certificate；浏览器不因为缺少 client certificate 自动失败。v1 的 mTLS key 与 application signing key 独立。
 6. 初始化 POTP/user-POTP 安全存储、server time offset 和日志脱敏。
 
 发现文档变化不能关闭本地安全策略；算法、issuer、CA trust bundle、HTTP 模式和 cookie policy 只能通过部署级受控配置修改，并在启动时审计。
 
 ### 2.2 登录和 seed 接收
 
-高层 API 可以提供 `login(primaryAuthProvider)`。内部执行 discovery、login challenge、P-256 proof、`IdentityProvider` primary auth、session 创建和 POTP context provision 全流程。
+高层 API 可以提供 `login(primaryAuthProvider)`。内部执行 discovery、必要的 initial enrollment、login challenge、P-256 proof、`IdentityProvider` primary auth、session 创建、POTP context provision 和 seed-confirm 全流程。
 
-登录成功响应：
+每个创建新 session 的 login transaction 都返回一次该 session 的 seed；不是只有账号首次登录才返回。登录成功响应：
 
-- 浏览器：服务端设置 `__Host-sco_session` 或等价 `Secure; HttpOnly; SameSite` cookie；JS 不读取 session 原文。
+- 浏览器：同源 Gateway/BFF 设置 `__Host-sco_session` 或等价 `Secure; HttpOnly; SameSite` cookie；auth/API/IAM 不跨 host，JS 不读取 session 原文。
 - native/service：opaque token 交给 `SessionStore` 的安全实现。
-- POTP seed：只在响应中的一次性 `potp_provision` 字段出现，交给 `DynamicTokenProvider` 立即导入安全存储；响应必须 `no-store`。
+- POTP seed：只在该 login transaction 的 `potp_provision` 字段出现，交给 `DynamicTokenProvider` 立即导入安全存储并调用 seed-confirm；响应必须 `no-store`。pending TTL 内同一 idempotency transaction 可返回同一结果，超时后只重新 login，不补发旧 seed。
 - 不返回 P-256 私钥、mTLS 私钥、user-POTP seed、内部数据库 ID 或未授权 claims。
 
-如果 seed 经过不应读取 seed 的网关，SDK 必须直连 SCO 或处理 HPKE 封装；不能把普通 HTTPS response header 当作安全 provision 通道。
+v1 允许受控 Gateway 作为 seed 信任边界，要求无缓存/无日志和内部 mTLS；不信任 Gateway 的部署使用 TLS passthrough 到 SCO。HPKE 需独立 recipient-key profile，不能把 application signing key 当作加密 key。
 
 ### 2.3 认证请求与路由分级
 
-业务调用 `Do(ctx, request)` 时，SDK 先根据服务端 route profile 决定行为：
+业务调用 `Do(ctx, request)` 时，SDK 不能从用户输入选择 profile；它先通过服务端 route/challenge 响应取得 `authentication_profile + auth_policy_version + covered_components`，再执行行为：
 
 | profile | SDK 行为 |
 | --- | --- |
 | `public-static` | 不附加 session、P-256 signature 或 POTP；保持缓存语义。 |
-| `signed-only` | 获取一次性 challenge，计算 body digest，使用 P-256 RFC 9421 签名。 |
-| `request-protected` | 获取绑定实际 method/authority/path/query/body 的 challenge，生成 OCRA/POTP 43 字符 response，再完成 P-256 签名。 |
+| `initial-enrollment` | 使用 primary identity/invite/admin transaction 登记首个 P-256 key；不要求旧 credential。 |
+| `challenge-issue` | 使用 session + CSRF/Origin 获取目标 challenge；不要求目标 challenge/POTP。 |
+| `signed-only` | 获取一次性 challenge，计算 RFC 9530 content digest，使用 P-256 RFC 9421 签名。 |
+| `request-protected` | 获取绑定实际 RFC 9421 method/authority/path/query/content 的 challenge，生成 OCRA/POTP 43 字符 response，再完成 P-256 签名。 |
 | `mtls-request-protected` | 以上行为加上 CAM client certificate 和 mTLS transport。 |
 
 SDK 必须：
 
-1. 在发送 body 前计算最终 `Content-Digest`，确保发送 bytes 与签名输入一致。
-2. 使用服务端返回的 challenge `time_step` 和 OCRA profile，不自行拼接字段。
-3. 对完全相同的请求上下文签名；POTP、challenge ID/value 和 audience 纳入 covered components。
+1. 在发送 body 前按 RFC 9530 计算 message content 的 `Content-Digest`，确保发送 bytes、Content-Encoding 和签名输入一致。
+2. 使用服务端返回的 challenge `time_step`、OCRA profile 和 policy version，不自行拼接字段。
+3. 对完全相同的 RFC 9421 请求上下文签名；POTP、challenge ID/value、profile/version、content digest 和 audience 纳入 covered components。
 4. 收到 rotation `recommended/required` 时按受控状态机轮换，不把通知当作已完成轮换。
 5. 只对尚未发送且可确认安全的请求重试；非幂等未知结果交给调用方或 idempotency key。
 
@@ -88,7 +90,7 @@ SDK 必须：
 
 ### 2.4 Session、seed 和 key 存储
 
-- Web：session 用 HttpOnly cookie；P-256 private key 和 POTP seed key 放 WebCrypto/受控 IndexedDB/worker。non-extractable 防止导出，但不能单独抵御同源 XSS。
+- Web：session 用同源 HttpOnly cookie；P-256 private key 和 POTP seed key 放 WebCrypto/受控 IndexedDB/worker。non-extractable 降低导出风险，但不能抵御同源 XSS 调用 key/cookie 发请求。
 - Native：session token、P-256 key handle、mTLS key handle 和 POTP seed 放 Keychain/Keystore/硬件-backed store。
 - Service：优先 workload identity/KMS/HSM；短期 session 只放内存或受限 secret store。
 - 多进程应用定义 token update lock，避免并发 refresh 触发 reuse detection 误报。
@@ -103,7 +105,7 @@ SDK 必须：
 - `tenant`：明确租户上下文。
 - `key_store`：P-256 key 创建和 sign 实现。
 - `dynamic_token_provider`：POTP context/seed 安全存储和 OCRA 计算实现。
-- `user_otp_provider`：独立 user-POTP factor 的安全输入/计算实现（无此能力时显式禁用相关流程，而非回退到 TOTP）。
+- `user_potp_provider`：独立 user-POTP factor 的安全输入/计算实现（无此能力时显式禁用相关流程，不回退到 TOTP）。
 - `identity_provider`：一次性 local/LDAP/OIDC primary auth callback 或服务端适配器。
 - `transport`：服务端证书验证、代理、超时和可选 mTLS。
 
@@ -112,7 +114,7 @@ SDK 必须：
 - challenge TTL、server clock skew、session refresh 提前量。
 - route profile allowlist 和显式 `signed-only` 路由。
 - POTP rotation 的提前量、请求数阈值和随机抖动。
-- mTLS certificate source、CAM trust bundle 更新 callback 和 overlap 上限。
+- mTLS certificate source、CAM trust bundle 更新 callback 和 overlap 上限；v1 application signing/mTLS 两个 credential 独立绑定。
 - 连接/请求超时、幂等请求重试次数和 backoff。
 - 日志级别、trace 注入和脱敏策略。
 

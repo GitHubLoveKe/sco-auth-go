@@ -14,7 +14,7 @@ SCO 把传输层身份、应用层请求证明和会话状态分开处理：
 
 | 模式 | 适用场景 | 首版要求 |
 | --- | --- | --- |
-| HTTPS + WebCrypto | 公网浏览器、移动端 Web、普通 API | 服务端证书校验 + P-256 应用签名 + 按 route policy 的 session/POTP；不要求 client certificate。 |
+| HTTPS + WebCrypto | 公网浏览器、移动端 Web、普通 API | 服务端证书校验 + 独立 P-256 application signing + 按 route policy 的 session/POTP；不要求 client certificate。 |
 | HTTPS + mTLS | 企业设备、桌面客户端、服务间调用 | CAM client certificate + 内部/外部 TLS 校验，并按 route policy 继续执行 P-256 签名和 POTP。 |
 | Gateway TLS termination | Nginx/APISIX/Envoy 边缘架构 | 网关完成外部 TLS/mTLS 预检，通过内部 mTLS 和可信 envelope 调用 SCO。 |
 | HTTP loopback | 本地协议测试 | 只允许非生产、测试账号和测试 seed；SDK 默认拒绝共享网络上的 HTTP。 |
@@ -39,18 +39,18 @@ CAM 是 mTLS 证书的唯一生命周期管理方：
 
 普通浏览器无法可靠、跨平台地由 Web 应用管理 client certificate 和 mTLS 私钥，因此公网 Web v1 不把 mTLS 作为认证前提：
 
-- 浏览器使用 WebCrypto non-extractable P-256 application credential。
+- 浏览器使用 WebCrypto non-extractable P-256 application credential；同源 XSS 仍可能调用 key 和 HttpOnly cookie，不能把 non-extractable 误写成完整 XSS 防护。
 - 服务端登记公钥/JWK thumbprint 和 credential 状态，不把浏览器应用 key 伪装成 X.509 证书。
 - 企业浏览器若由 MDM/系统策略预置 client certificate，可启用独立的 `mtls-request-protected` profile；证书仍由 CAM 签发和轮换。
 - 为每个用户使用 hostname/SAN 作为身份映射不能替代 credential registration、撤销和请求签名；per-user hostname 只能是明确 CAM profile 的路由标识，不能作为通用浏览器 mTLS workaround。
 
 ## 4. 应用签名 key 与 mTLS key
 
-首选把应用签名 credential 和 mTLS credential 视为两个逻辑对象：
+v1 把应用签名 credential 和 mTLS credential 视为两个独立对象：
 
 - 浏览器只有应用签名 key。
-- native/service 若 TLS 库和安全存储支持，可以让 mTLS leaf certificate 的 P-256 SPKI 同时作为应用签名 key。
-- 如果平台禁止 TLS 私钥用于应用签名，SDK 生成独立 P-256 signing key；SCO/CAM 必须建立 `signing_credential -> mtls_credential -> subject/device` 的明确绑定。
+- native/service 另生成 P-256 signing key；SCO/CAM 建立 `signing_credential -> mtls_credential -> subject/device` 的明确绑定。
+- 同一 SPKI 复用留作后续 profile，不能在 v1 根据平台“看起来支持”自动启用。
 - 任何情况下都不能由调用方临时组合“证书 A + 未登记签名 key B”。
 
 证书、应用 key 和 POTP context 可以协调轮换，但不默认共享 generation 或撤销状态；一个材料被撤销时，策略决定是否级联撤销关联 session/context。
@@ -63,7 +63,7 @@ CAM 是 mTLS 证书的唯一生命周期管理方：
 Client SDK/Browser -- HTTPS --> SCO Auth or Gateway --> API
 ```
 
-客户端验证服务端 issuer。seed 登录响应只有在客户端到 SCO 的可信 TLS 范围内才能明文返回；否则使用 HPKE/独立加密 key 封装。
+客户端验证服务端 issuer。v1 允许受控 Gateway 作为 seed 信任边界，要求 `no-store`、无日志和内部 mTLS；若 Gateway 不可信，seed 响应必须 TLS passthrough 到 SCO。HPKE/独立加密 key 作为后续 profile，不在 v1 假定可用。
 
 ### 5.2 网关终止
 
@@ -76,9 +76,9 @@ Client -- HTTPS/mTLS --> Nginx/APISIX -- internal mTLS --> SCO Auth
 网关在 rewrite 前捕获：
 
 - 实际 method、authority、normalized path/query。
-- 实际 body digest 或经可信模块验证的 `Content-Digest`。
+- RFC 9530 `Content-Digest`：去除 transfer framing 后、Content-Encoding 解码前的 message content bytes；同时捕获 `content-type`/`content-encoding`。
 - TLS/mTLS peer metadata、trust bundle version 和 revocation version。
-- 客户端原始 RFC 9421 signature input/headers，或由可信模块完成的验签结果。
+- 客户端完整 RFC 9421 signature input/headers；v1 由 SCO 最终验签，Gateway 不只传布尔验签结果。
 
 网关必须删除客户端提交的同名 `X-Forwarded-*`、`X-Client-Cert*`、`SSL-Client-*` 和 `X-SCO-*` 字段，再通过内部 mTLS 和 signed envelope 传递上下文。SCO 不接受普通客户端 header 作为证书或身份真相。
 
@@ -87,10 +87,13 @@ Client -- HTTPS/mTLS --> Nginx/APISIX -- internal mTLS --> SCO Auth
 ```text
 gateway_id
 authentication_profile
+auth_policy_version
 tenant_id
 audience
 original method/authority/path/query
 content_digest
+content_type/content_encoding
+client_signature_fields
 client certificate thumbprint/serial (if mTLS)
 trust_bundle_version
 revocation_version
@@ -99,7 +102,7 @@ issued_at/expires_at
 gateway_signature
 ```
 
-`original_request_hash` 只能证明网关捕获的请求版本，不能替代 SCO 所需的 canonical HTTP components；若 SCO 需要验证客户端应用签名，相关字段必须透明传递或由网关可信模块验证并纳入 envelope。
+`original_request_hash` 只能证明网关捕获的请求版本，不能替代 SCO 所需的 canonical HTTP components；完整客户端 signature fields 必须透明传递并由 SCO 最终验证。Gateway 必须使用内部 mTLS + signed envelope，不能让客户端自报的 header 选择 route profile、session、credential 或 context。
 
 ## 6. CAM、SCO、Gateway 的责任矩阵
 

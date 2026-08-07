@@ -15,7 +15,7 @@ SCO 是面向 API、客户端 SDK 和网关的认证组件，负责证明“谁�
 | challenge | 32 bytes CSPRNG value，推荐 TTL 45 秒，成功后原子消费 |
 | POTP | `SCO-POTP-OCRA/1`，OCRA-1/HMAC-SHA-256，完整 response base64url 43 字符 |
 | POTP 适用范围 | 静态资源免认证；受保护 `/api/**`、`/auth/**`、`/iam/**` 默认需要 |
-| seed | 登录成功后的首次安全响应一次性下发；32 bytes；KMS envelope encryption |
+| seed | 每个新 session 的 login transaction 响应逻辑一次下发；32 bytes；KMS envelope encryption |
 | seed 粒度 | 每个登录 session 一个 POTP context；rotation 产生新 generation |
 | session | 浏览器 `Secure; HttpOnly` opaque cookie；native/service 使用安全存储 bearer |
 | user factor | 独立 `SCO-USER-OCRA/1` 长字符串 challenge-response，不使用 6/8 位 TOTP |
@@ -26,12 +26,14 @@ SCO 是面向 API、客户端 SDK 和网关的认证组件，负责证明“谁�
 | profile | 用途 | 认证要求 |
 | --- | --- | --- |
 | `public-static` | `js/css/png`、字体、favicon 等公开内容 | 仅 TLS，无 session/POTP/应用签名 |
-| `login-bootstrap` | 登录、首次 seed provision 和恢复入口 | login challenge + P-256 key proof + primary identity；按策略 user-POTP |
+| `login-bootstrap` | 登录、新 session seed provision 和恢复入口 | login challenge + P-256 key proof + primary identity；按策略 user-POTP |
+| `initial-enrollment` | 首个 application credential/CSR | primary identity + enrollment transaction/invite/admin approval + 新 key PoP |
+| `challenge-issue` | 获取 request/step-up/rotation challenge | session + CSRF/Origin + 限流；不要求目标 challenge/POTP |
 | `signed-only` | 显式批准的低风险幂等读取 | session + 一次性 challenge + P-256 签名，不含 POTP |
 | `request-protected` | API、认证和 IAM 数据面 | session + P-256 签名 + OCRA/POTP + request challenge |
 | `mtls-request-protected` | 服务间、企业设备、高风险入口 | `request-protected` + CAM mTLS 和撤销检查 |
 
-profile 由服务端 route policy 决定，客户端不能通过省略头部自行降级。登录、seed provision、logout、rotation 等控制面接口虽然位于 `/auth`，但按 purpose 使用 bootstrap 或 step-up 语义，不要求在没有 seed 时先提供 POTP。
+profile 由服务端 route policy 决定，客户端不能通过省略头部自行降级。challenge、initial enrollment、login、seed confirm、logout、rotation 等控制面接口虽然位于 `/auth`，但按 purpose 使用 bootstrap/challenge-issue/step-up 语义，不要求尚未建立的 proof。
 
 ## 2. 领域模型
 
@@ -45,17 +47,17 @@ profile 由服务端 route policy 决定，客户端不能通过省略头部自�
 | `ClientCertificate` | CAM 签发的 mTLS 证书元数据 | serial、issuer、SAN、EKU、trust/revocation version | 可续期、可撤销 |
 | `Session` | 会话生命周期和策略上下文 | token hash、session key、subject、credential/context 引用、idle/absolute expiry、版本 | 短期 |
 | `Challenge` | login/request/step-up 等一次性上下文 | value hash、purpose、绑定字段、TTL、消费状态 | 一次性 |
-| `DynamicTokenContext` | session-scoped POTP seed 和 generation | context ID、session key、credential、KMS ref、seed version、状态、计数 | 可轮换、可撤销 |
-| `UserOtpFactor` | 独立用户长字符串因子 | factor ID、加密 seed、generation、失败计数、锁定、状态 | 可轮换、可撤销 |
+| `DynamicTokenContext` | session-scoped POTP seed 和 generation | POTP context ID、session key、credential、KMS ref、seed version、状态、计数 | 可轮换、可撤销 |
+| `UserPotpFactor` | 独立用户长字符串因子 | factor ID、加密 seed、generation、失败计数、锁定、状态 | 可轮换、可撤销 |
 | `IdentityProvider` | 外部身份验证适配器 | provider ID、协议、断言映射和状态 | 配置化 |
 | `Policy` | route、算法、TTL、step-up 和传输约束 | 版本化 profile 和 allowlist | 版本化 |
 | `AuditEvent` | 安全审计和链路关联 | request ID、主体、结果、版本、来源摘要 | 持久 |
 
 ### 2.1 Credential 与证书
 
-浏览器的 WebCrypto P-256 公钥是 application credential，不是 X.509 证书；服务端保存 SPKI/JWK thumbprint，并通过 proof-of-possession 绑定到 subject。native/service 可使用 CAM 签发的 P-256 client certificate 作为传输 credential，并在平台允许时复用相同 SPKI 做应用签名。
+浏览器的 WebCrypto P-256 公钥是 application credential，不是 X.509 证书；服务端保存 SPKI/JWK thumbprint，并通过 proof-of-possession 绑定到 subject。native/service 的 CAM client certificate 是独立 transport credential；v1 不复用同一 SPKI 做应用签名。
 
-如果 TLS 私钥不能用于 HTTP signing，必须登记独立 signing credential，并由 SCO/CAM 明确绑定到同一 subject/device。证书指纹、SAN 和设备名称只用于绑定、审计和策略，不直接等同于业务权限。
+SCO 维护 `signing_credential -> mtls_credential -> subject/device` 绑定和撤销级联策略。证书指纹、SAN 和设备名称只用于绑定、审计和策略，不直接等同于业务权限。
 
 ### 2.2 Subject 与身份源
 
@@ -92,7 +94,7 @@ profile 由服务端 route policy 决定，客户端不能通过省略头部自�
 - 通过 `KeyStore` 生成或加载不可导出的 P-256 key，并管理公钥/credential metadata。
 - 获取与实际请求绑定的 challenge，调用 `DynamicTokenProvider` 生成 OCRA/POTP response。
 - 使用 RFC 9421 对完全相同的 HTTP method、authority、path、query、body digest 和认证字段签名。
-- 在登录成功响应中接收一次性 seed，并写入 WebCrypto、Keychain、Keystore、TPM 或 KMS-backed store。
+- 在每个新 session 的 login transaction 响应中接收 seed，写入 WebCrypto、Keychain、Keystore、TPM 或 KMS-backed store，并完成 seed-confirm。
 - 处理 session cookie/bearer、refresh、logout、rotation 和安全重试；未知提交结果不盲目重放非幂等请求。
 - 通过 `IdentityProvider`/credential callback 接收一次性认证输入，不长期保存密码。
 
@@ -105,8 +107,8 @@ profile 由服务端 route policy 决定，客户端不能通过省略头部自�
 
 ### 3.3 Edge Gateway（PEP）
 
-- 终止外部 TLS/mTLS，使用 CAM trust bundle 预检链、SAN、EKU、有效期和撤销 freshness。
-- 在 rewrite 前捕获实际 method、authority、path、query 和 body digest，调用 SCO 进行最终认证。
+- 终止外部 TLS/mTLS，使用 CAM trust bundle 预检链、SAN、EKU、有效期和撤销 freshness；受控 Gateway 属于 v1 seed 传输信任边界。
+- 在 rewrite 前捕获实际 RFC 9421 components 和 RFC 9530 message content digest，通过内部 mTLS + signed envelope 调用 SCO；SCO 始终执行客户端签名/POTP 最终验证。
 - 删除客户端伪造的 `X-SCO-*`、`X-Forwarded-*` 和证书头，只注入来自可信内部响应的白名单身份上下文。
 - 按 route policy 对静态资源、signed-only、request-protected 和 mTLS profile 做 enforcement；不能把认证结果错误缓存成永久 allow。
 - 资源、动作和角色交给外部授权层，不在网关复制 SCO 的 seed 或认证规则。
@@ -120,7 +122,7 @@ profile 由服务端 route policy 决定，客户端不能通过省略头部自�
 
 ### 3.5 存储层
 
-- **持久库**：Subject、IdentityProvider binding、Credential、ClientCertificate、Policy、context 元数据、UserOtpFactor 元数据和审计索引。
+- **持久库**：Subject、IdentityProvider binding、Credential、ClientCertificate、Policy、context 元数据、UserPotpFactor 元数据和审计索引。
 - **Redis/等价 KV**：session index/metadata、challenge、原子消费状态、限流和短期撤销缓存。
 - **KMS/HSM**：POTP/user factor seed envelope key、服务端签名密钥和高价值加密材料。
 - **拆分部署**：seed ciphertext/ref 可放独立 context store；session 只保留 context ID/version，读取顺序和权限不变。
@@ -129,7 +131,7 @@ profile 由服务端 route policy 决定，客户端不能通过省略头部自�
 
 ### 4.1 客户端到边缘
 
-TLS 保护传输。浏览器的 application key 使用 WebCrypto non-extractable 保护，但同源 XSS 仍可能调用签名/HMAC；必须配合独立 auth origin、CSP、Trusted Types、严格依赖治理、CSRF 和 CORS。真正高保证设备后续采用 WebAuthn/passkey/硬件 attestation profile。
+TLS 保护传输。浏览器通过同源 Gateway/BFF 访问 auth、API 和 IAM，session cookie 不跨 host。WebCrypto non-extractable key 只能降低导出风险，同源 XSS 仍可能调用签名/HMAC 并携带 HttpOnly cookie；必须配合隔离 auth 代码、CSP、Trusted Types、严格依赖治理、CSRF 和 CORS。真正高保证设备后续采用 WebAuthn/passkey/硬件 attestation profile。
 
 ### 4.2 边缘到 SCO
 
@@ -150,7 +152,8 @@ TLS 保护传输。浏览器的 application key 使用 WebCrypto non-extractable
 
 ### 5.2 数据面
 
-- 根据 token hash 找到 session key，检查生命周期和版本。
+- 根据 cookie 或 bearer token hash 找到 session key；同时出现两种 session credential 时拒绝。
+- 从 session 服务端状态派生 credential、POTP context、generation、seed version 和 auth policy version；客户端字段只做一致性检查。
 - 查找 credential 公钥，验证 RFC 9421 P-256 签名。
 - 按 route policy 决定是否读取 session-scoped POTP context，解封装 seed，验证 OCRA response。
 - 原子消费 challenge，输出最小 authentication context。
@@ -173,6 +176,7 @@ public_key_ref
 mtls_cert_thumbprint (optional)
 potp_context_id
 potp_generation
+seed_version
 auth_level
 issued_at
 last_seen_at
@@ -180,17 +184,17 @@ idle_expires_at
 absolute_expires_at
 session_version
 status
-policy_version
+auth_policy_version
 ```
 
-`session_key` 是服务端内部 opaque key，不由客户端选择，也不等于 cookie/bearer 原文。seed 通过 `potp_context_id + generation` 引用到加密子记录或独立 context store。
+`session_key` 是服务端内部 opaque key，不由客户端选择，也不等于 cookie/bearer 原文。seed 通过服务端 session 中的 `potp_context_id + potp_generation + seed_version` 引用到加密子记录或独立 context store；请求提交的同名字段不能选择读取路径。
 
 ### 6.2 生命周期规则
 
 - 登录成功总是创建新 session，绝不升级匿名 session，防止 fixation。
 - 成功请求可以延长 idle expiry，但不能超过 absolute expiry；续期写入有最小间隔。
 - refresh 原子轮换 token；旧 token 进入 reuse detection，发现重复使用则撤销 token family。
-- credential、POTP context、user factor、密码/外部身份状态变化可独立撤销关联 session。
+- credential、POTP context、user-POTP factor、密码/外部身份状态变化可独立撤销关联 session。
 - session token、seed、私钥不出现在 URL、日志、错误详情或下游身份头。
 
 ### 6.3 初始建议值
@@ -202,12 +206,12 @@ policy_version
 - challenge consume、session refresh、POTP context rotation、user factor challenge 和撤销更新必须有原子语义。
 - Redis/KMS/credential/policy/IdP 故障时受保护路由拒绝或返回 503；不得 fail-open。
 - revocation feed 可短期缓存，但必须有最大陈旧时间；高风险 mTLS 入口可要求最新版本。
-- MVP：P-256、OCRA/POTP、session cookie、账号/外部身份 SPI、CAM issue/renew/revoke 适配、网关 verify 契约和最小 SDK。
+- MVP：initial enrollment、P-256、OCRA/POTP、session cookie、账号/外部身份 SPI、CAM issue/renew/revoke 适配、网关 verify 契约和最小 SDK。
 - 后续：OIDC/LDAP 具体适配器、低风险 signed-only 性能 profile、WebAuthn/passkey、浏览器托管 mTLS、多区域和高性能 challenge 预取。
 
 ## 8. 成功标准
 
-- 每个受保护请求可追溯到 `request_id + tenant + subject + sid + kid + token_context_id + policy_version`。
+- 每个受保护请求可追溯到 `request_id + tenant + subject + sid + kid + potp_context_id + auth_policy_version`。
 - 同一 challenge 在并发环境最多成功一次；重放返回稳定业务码并产生审计事件。
 - 公开静态资源不依赖 session/POTP，受保护 API 不能通过客户端配置静默降级。
 - credential、session、POTP context 和 user factor 均可独立撤销、轮换和恢复。

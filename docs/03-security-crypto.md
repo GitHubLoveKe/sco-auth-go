@@ -43,7 +43,7 @@ SCO 的目标不是让请求带一个不可读字符串，而是保证：
 | challenge 猜测 | 32-byte CSPRNG value、短 TTL、purpose 绑定和多维限流；ID 与 value 分离。 |
 | challenge 并发消费 | 验证完成后原子 compare-and-set；同一 challenge 最多一次成功。 |
 | OCRA profile 分歧 | 固定 OCRASuite、DataInput、Q 编码、完整 HMAC 输出和跨语言向量；不依赖默认库行为。 |
-| 代理规范化差异 | RFC 9421 covered components、实际 body digest、rewrite 前捕获、拒绝重复/歧义 header。 |
+| 代理规范化差异 | RFC 9421 covered components、RFC 9530 message content digest、rewrite 前捕获、拒绝重复/歧义 header。 |
 | session token 泄露 | TLS、浏览器 HttpOnly cookie/native secure store、服务端 token hash、签名/POTP 双 proof、idle/absolute TTL、撤销。 |
 | session fixation | 每次登录创建新 session，不升级匿名或旧 session。 |
 | P-256 私钥丢失/被盗 | non-extractable/hardware-backed store、credential 状态机、短期证书、轮换、撤销和恢复 enrollment。 |
@@ -53,7 +53,7 @@ SCO 的目标不是让请求带一个不可读字符串，而是保证：
 | 浏览器 XSS | WebCrypto key 设为 non-extractable 只能降低导出风险，不能阻止脚本调用；必须使用独立 auth origin、严格 CSP、Trusted Types、依赖审计和短 session。 |
 | 密码暴力 | IdentityProvider 负责密码哈希/策略；SCO 做 IP+账号+tenant+credential 限流、渐进延迟、锁定和告警。 |
 | 账号枚举 | login/credential/factor 失败对外泛化；细节只进受控审计。 |
-| mTLS 证书伪造 | CAM 私有 CA/HSM、clientAuth EKU、SAN namespace、短期证书、trust bundle 和撤销 feed。 |
+| mTLS 证书伪造 | CAM 私有 CA/HSM、clientAuth EKU、SAN namespace、短期证书、trust bundle 和撤销 feed；mTLS credential 与 application signing credential 独立绑定。 |
 | 网关身份头伪造 | 清除客户端同名头；内部 mTLS/signed envelope；SCO 根据 credential 真相源最终校验。 |
 | Redis/KMS/IdP 故障 | 受保护路由 fail-closed，明确最大陈旧时间和 503/504 映射。 |
 | 网络重试重复业务 | SDK 区分幂等性；非幂等未知结果不自动重放；业务使用 idempotency key。 |
@@ -65,23 +65,25 @@ SCO 的目标不是让请求带一个不可读字符串，而是保证：
 
 ### 4.1 P-256 应用签名
 
-- 首选 `ECDSA P-256 + SHA-256`，因为浏览器 WebCrypto、Go 和主流平台均有成熟实现。
-- RFC 9421 signature base 由 profile 的 covered components 决定；不得自行对 JSON 或完整 URL 做另一套 canonicalization。
+- 首选 `ECDSA P-256 + SHA-256`，算法标识为 `ecdsa-p256-sha256`，因为浏览器 WebCrypto、Go 和主流平台均有成熟实现。
+- RFC 9421 signature base 由 profile 的 covered components 决定；不得自行对 JSON 或完整 URL 做另一套 canonicalization。`@method` 保留原始大小写，`@query` 保留开头 `?`，不排序或 percent-decode。
 - v1 传输签名为固定 64-byte IEEE P1363 `r || s`；Go/Java 等返回 DER 时必须在适配层明确转换，不能让每个 SDK 自行猜测。
 - 服务端只接受 `ecdsa-p256-sha256` allowlist；Ed25519、RSA-PSS 等留作后续 profile，不能作为 v1 默认或动态降级选项。
 - 摘要使用 SHA-256 或更强标准摘要；不使用 MD5、SHA-1 或自定义快速 hash。
 
-浏览器 credential 保存的是 non-extractable `CryptoKey` 和公钥 metadata；X.509 mTLS certificate 是另一个 transport profile，不能把“公钥”或“证书 thumbprint”当成私钥证明。
+浏览器 credential 保存的是 non-extractable `CryptoKey` 和公钥 metadata；X.509 mTLS certificate 是另一个 transport profile，不能把“公钥”或“证书 thumbprint”当成私钥证明。non-extractable 不阻止同源 XSS 调用 key；高保证场景使用 WebAuthn/passkey 或独立 auth origin/BFF。
 
 ### 4.2 OCRA/POTP
 
 - 使用 RFC 6287 OCRA-1/HMAC-SHA-256；设备 profile 固定为 `OCRA-1:HOTP-SHA256-0:QH64-T30S`。
-- Q 由固定 typed field sequence 的 SHA-256 摘要生成，并在 OCRA DataInput 中按 RFC 6287 右补零到 128 bytes。
+- Q 由固定 typed field sequence 的 SHA-256 摘要生成；线路上用 64 个小写 hex 字符表示，进入 OCRA DataInput 前 hex-decode 为 32 bytes，再按 RFC 6287 右补零到 128 bytes。
 - response 使用完整 32-byte HMAC，默认 base64url 无 padding 43 字符；不使用数字动态截断。
 - `T30S` 只提供 time-step 语义；challenge TTL 和原子消费才负责一次性/重放控制。
 - seed 每个 session context 独立生成，服务端 CSPRNG + KMS envelope 为首选；公开公钥 hash/salt 不能产生秘密。
-- seed 登录成功响应一次性 provision；客户端和服务端分别使用安全存储；服务端解密权限与普通 session 查询隔离。
+- 每个新 session 的 login transaction 响应逻辑一次 provision seed；confirm/refresh/普通 API 不返回 seed。客户端和服务端分别使用安全存储；服务端解密权限与普通 session 查询隔离。
 - P-256 signature 和 POTP 必须同时通过，除非 route policy 明确选择 `signed-only`；POTP 单独不能建立设备身份。
+
+`Content-Digest` v1 只接受唯一 `sha-256` Structured Field member，输入是去除 transfer framing 后、Content-Encoding 解码前的 message content bytes；存在时必须同时覆盖 `content-type` 和 `content-encoding`。Gateway 不得在客户端验签前后重压缩或改写同一 content。
 
 OCRA 第三方库可能对 `t=0`、Q hex 解码和历史 errata 处理不同，首版必须有原始字节 test vectors 和至少 Go/TypeScript 两个独立实现的互验。
 
@@ -128,14 +130,14 @@ SDK 默认只暴露 `sign()` 和受控 HMAC/use 操作，不提供无条件的 `
 1. 使用另一活跃 credential、user-POTP、外部 IdP 或管理员恢复完成强认证。
 2. 撤销丢失 key、mTLS certificate、session 和相关 POTP context。
 3. 客户端生成新 P-256 key，完成 enrollment、CAM issue 和 proof-of-possession。
-4. 重新 provision 新 session/context，并检查异常登录、IP、设备和权限变更。
+4. 重新 login 创建新 session/context，并检查异常登录、IP、设备和权限变更；不补发旧 seed。
 
 不允许“找回私钥”、把旧公钥改回数据库或把设备 POTP seed当作 user factor 恢复。
 
 ## 6. Session、Cookie 和时间
 
 - session token 至少 256 bit 随机；服务端保存带域分离的 SHA-256/HMAC hash。
-- 浏览器默认 `Secure; HttpOnly; SameSite=Lax/Strict` cookie；推荐 `__Host-` 前缀、`Path=/`、不设置 Domain。跨站业务使用 CSRF token、Origin/Referer 校验和严格 CORS。
+- 浏览器默认由同源 Gateway/BFF 设置 `__Host-`、`Secure; HttpOnly; SameSite=Lax/Strict` cookie，auth/API/IAM 不跨 host 发送；跨 origin 业务必须设计显式 token exchange。跨站状态变更使用 CSRF token、Origin/Referer 校验和严格 CORS；cookie 与 bearer 同时出现直接拒绝。
 - native/service bearer 只保存在 Keychain/Keystore/KMS 等安全存储中，且请求仍需按 policy 提供 P-256/POTP proof。
 - idle timeout 不能替代 absolute timeout；refresh token rotation 检测 reuse；撤销状态不能被过期缓存恢复。
 - 服务器用同步墙上时钟处理协议时间和审计，用单调时钟处理本地间隔；challenge 返回 `server_time/time_step` 供 SDK 校准。
@@ -145,7 +147,7 @@ SDK 默认只暴露 `sign()` 和受控 HMAC/use 操作，不提供无条件的 `
 - 生产入口使用 TLS 1.2+、可信服务端证书和安全 cipher policy。
 - CAM 管理 CA/HSM、client certificate profile、issue/renew/revoke 和 trust/revocation feed；SCO 作为 RA，不持有 CA 私钥。
 - certificate 必须限制 `clientAuth`、KeyUsage、SAN namespace、issuer 和有效期；证书指纹只用于绑定/审计。
-- TLS 在网关终止后，只有可信内部 mTLS/signed envelope 可以向 SCO 提供 peer certificate metadata 和原始请求摘要。
+- TLS 在网关终止后，只有可信内部 mTLS/signed envelope 可以向 SCO 提供 peer certificate metadata、完整客户端 signature fields 和原始请求摘要；SCO 是最终 application proof 验证方。
 - trust bundle/revocation cache 超过 policy freshness 时，高风险 mTLS route fail-closed；不能回退成 session-only 或 POTP-only。
 
 ## 8. 浏览器、SDK 和日志风险
