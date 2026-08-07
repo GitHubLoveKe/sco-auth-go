@@ -13,10 +13,12 @@
 
 ### 1.2 认证头
 
-公共 API 可能使用：
+公共 API 按客户端和 route profile 使用 cookie 或认证头。浏览器默认由服务端设置 `Secure; HttpOnly; SameSite` session cookie；原生/服务 SDK 才使用 Authorization bearer。两者都不能替代 route 所需的应用签名和 POTP。
 
 ```text
+Cookie: __Host-sco_session=<opaque-session-token>
 Authorization: Bearer <opaque-session-token>
+SCO-Auth-Profile: <server-selected-profile>
 SCO-Key-Id: <kid>
 SCO-Audience: <audience>
 SCO-POTP-Context: <token-context-id>
@@ -30,7 +32,7 @@ Content-Digest: sha-256=:...:
 X-Request-Id: <caller-request-id>
 ```
 
-生产接口不得接受 query 中的 session token 或签名。客户端可以发送 `X-Request-Id` 作为关联 ID，但服务端必须校验长度/字符集，必要时重新生成，不能将其作为认证依据。
+生产接口不得接受 query 中的 session token、POTP 或签名。客户端可以发送 `X-Request-Id` 作为关联 ID，但服务端必须校验长度/字符集，必要时重新生成，不能将其作为认证依据。认证头和 cookie 中的秘密必须进入日志脱敏清单。
 
 ### 1.3 成功和错误 envelope
 
@@ -57,23 +59,25 @@ X-Request-Id: <caller-request-id>
 - `retryable=true` 不代表可以原样重放请求；SDK 仍需根据幂等性重新获取 challenge。
 - 认证挑战失败通常使用 `401`；已经认证但无权限使用 `403`；依赖故障使用 `503`/`504`。
 
-## 2. 公共接口目录
+## 2. Route profile 与公共接口
+
+静态前端资源（例如 `js`、`css`、`png`、字体）使用 `public-static`，不要求 session、签名或 POTP，并可以按缓存策略公开缓存。受保护的 `/api/**`、`/auth/**`、`/iam/**` 默认使用 `request-protected`；登录引导、首次 seed 下发和恢复接口使用 `login-bootstrap` 或 step-up profile。低风险 `signed-only` 只能由服务端 policy 显式配置，客户端不能通过缺少 POTP 头部自行降级。
 
 | 方法 | 路径 | 作用 | 认证 |
 | --- | --- | --- | --- |
 | GET | `/.well-known/sco` | 获取版本、算法、传输和 endpoint 能力 | 无，但必须通过可信 TLS issuer |
-| POST | `/v1/auth/challenges` | 创建 login/request/POTP/step-up/rotation challenge | 按 purpose 决定 |
-| POST | `/v1/auth/login` | 使用密码/外部 IdP 和证书 credential 登录并创建/关联 POTP context | 登录 challenge + TLS |
-| POST | `/v1/auth/sessions/refresh` | 轮换并刷新 session | 当前 session + 证书签名 + POTP proof |
-| GET | `/v1/auth/sessions/current` | 查询当前 session 的非敏感状态 | session + 证书签名 + POTP proof |
+| POST | `/v1/auth/challenges` | 创建 login/request/POTP/step-up/rotation challenge | 按 purpose/profile 决定 |
+| POST | `/v1/auth/login` | 使用 primary identity、P-256 proof 登录并创建 session/context | `login-bootstrap` |
+| POST | `/v1/auth/sessions/refresh` | 轮换并刷新 session | 当前 session + P-256 signature + POTP proof |
+| GET | `/v1/auth/sessions/current` | 查询当前 session 的非敏感状态 | session + P-256 signature + POTP proof |
 | POST | `/v1/auth/logout` | 注销当前或指定允许范围的 session | 当前 session；幂等 |
-| POST | `/v1/auth/credentials/enroll` | 创建 pending 证书 credential 和 POTP context | 强认证/管理员策略 |
+| POST | `/v1/auth/credentials/enroll` | 创建 pending application credential；mTLS profile 可同时申请 CAM 证书 | 强认证/管理员策略 |
 | POST | `/v1/auth/credentials/{kid}/confirm` | 完成新 key 的 proof-of-possession | 新 key proof + 原 credential/step-up |
 | POST | `/v1/auth/credentials/{kid}/rotate` | 发起或确认 key 轮换 | 原 key + 新 key |
 | POST | `/v1/auth/credentials/{kid}/revoke` | 撤销 credential | 当前强认证/管理员 |
-| POST | `/v1/auth/otp/enroll` | 创建 OTP factor 和一次性 enrollment secret | 强认证 |
-| POST | `/v1/auth/step-up/verify` | 验证独立用户 OTP 并签发动作级 step-up token | session + challenge |
-| POST | `/v1/auth/potp/provision` | 创建/确认 POTP context，并一次性 provision seed | 证书 proof + 强认证 |
+| POST | `/v1/auth/otp/enroll` | 创建独立 user-POTP factor 和一次性 enrollment secret | 强认证 |
+| POST | `/v1/auth/step-up/verify` | 验证独立 user-POTP 并签发动作级 step-up token | session + user challenge |
+| POST | `/v1/auth/potp/provision` | 补发或确认 POTP context；仅在 login 响应未下发时使用 | 强认证 + 一次性 provision |
 | POST | `/v1/auth/potp/rotate` | 轮换 POTP context/seed | 当前证书 + 用户 step-up（按策略） |
 | POST | `/internal/v1/auth/verify` | 网关验证请求并返回 authenticated/step-up/deny | 内部 mTLS/服务身份 |
 | POST | `/internal/v1/auth/introspect` | 受控查询 session/credential 状态 | 内部 mTLS/服务身份 |
@@ -101,9 +105,12 @@ X-Request-Id: <caller-request-id>
   "server_time": "2026-08-07T12:00:00Z",
   "time_step": 58765440,
   "signature_profile": {
-    "name": "sco-http-message-signature-1",
-    "covered_components": ["@method", "@authority", "@path", "@query", "content-digest", "sco-challenge-id", "sco-challenge", "sco-audience"]
-  }
+    "name": "sco-http-rfc9421-p256-1",
+    "algorithm": "ecdsa-p256-sha256",
+    "signature_encoding": "p1363-raw-64",
+    "covered_components": ["@method", "@authority", "@path", "@query", "content-digest", "sco-key-id", "sco-challenge-id", "sco-challenge", "sco-audience", "sco-potp"]
+  },
+  "potp_profile": "SCO-POTP-OCRA/1"
 }
 ```
 
@@ -114,15 +121,17 @@ X-Request-Id: <caller-request-id>
 请求需要包含：
 
 - `tenant` 或可验证的 issuer context。
-- 用户名/账号标识和密码，或外部 IdP 一次性结果。
-- 客户端证书或证书引用、`kid`、算法和证书公钥 thumbprint。
+- 用户名/账号标识和 primary identity 结果，或外部 `IdentityProvider` 的一次性断言。
+- P-256 公钥/credential 引用、`kid`、算法和公钥 thumbprint；native/service mTLS 证书按 profile 提供。
 - login challenge 及 RFC 9421 签名。
 
-成功响应包含 opaque session token、`sid`、subject 非敏感 ID、认证级别和过期信息。首次强认证后只能通过独立的 `/v1/auth/potp/provision` 响应返回 POTP seed；普通登录、refresh 和普通 API 不返回 POTP/user OTP seed。用户 OTP enrollment 和 POTP rotation 必须有独立状态与审计。
+成功响应包含 `sid`、subject 非敏感 ID、认证级别和过期信息；浏览器 session 通过 HttpOnly cookie 设置，原生/服务 SDK 可通过受保护响应体接收 opaque token。首次强认证成功时，响应可以一次性包含当前 session context 的 POTP seed；响应必须 `no-store`，且 seed 只在 pending context 的一次 provision 窗口内出现。普通 login、refresh、普通 API 和重复 provision 不返回 seed。用户-POTP enrollment、POTP rotation 和 recovery 必须有独立状态与审计。
+
+若 seed 响应经过不应读取 seed 的 TLS 终止点，必须使用 client-to-SCO 端到端 TLS 或 HPKE 封装；不能依赖普通网关 header 传递 seed。
 
 ### 3.3 `POST /v1/auth/sessions/refresh`
 
-refresh 要求当前 session 未过 absolute expiry，且使用活跃证书 credential 和 POTP context 完成 proof。响应返回新 token 并使旧 token 进入 reuse detection。客户端收到网络超时后不能假设旧 token 仍有效，应调用受控的 session 状态查询或重新登录。
+refresh 要求当前 session 未过 absolute expiry，且使用 active P-256 application credential 和 POTP context 完成 route 要求的 proof。响应轮换 cookie/token 并使旧 token 进入 reuse detection，不重复下发 seed。客户端收到网络超时后不能假设旧 token 仍有效，应调用受控的 session 状态查询或重新登录。
 
 ### 3.4 `POST /internal/v1/auth/verify`
 
@@ -132,6 +141,7 @@ refresh 要求当前 session 未过 absolute expiry，且使用活跃证书 cred
 {
   "request_id": "req_01...",
   "route": {
+    "authentication_profile": "request-protected",
     "audience": "orders-api",
     "resource": "orders",
     "action": "create"
@@ -145,7 +155,7 @@ refresh 要求当前 session 未过 absolute expiry，且使用活跃证书 cred
     "content_digest": "sha-256=:...:"
   },
   "forwarded_auth": {
-    "authorization": "Bearer ...",
+    "session_token": "cookie-or-bearer-value",
     "signature_input": "...",
     "signature": "...",
     "key_id": "...",
@@ -178,7 +188,7 @@ refresh 要求当前 session 未过 absolute expiry，且使用活跃证书 cred
   "request_id": "req_01...",
   "authentication": "valid",
   "subject": {"id": "sub_123", "tenant_id": "tenant_a"},
-  "session": {"id": "sid_123", "auth_level": "certificate+potp+password"},
+  "session": {"id": "sid_123", "auth_level": "p256+potp+primary-auth"},
   "token_context": {"id": "ptc_123", "generation": 3},
   "claims": {"subject_type": "user"},
   "auth_policy_version": "auth-policy-42",
@@ -190,7 +200,7 @@ refresh 要求当前 session 未过 absolute expiry，且使用活跃证书 cred
 
 ### 3.5 `POST /v1/auth/step-up/verify`
 
-请求包含当前 session、step-up challenge、独立用户 OTP code、`purpose`、资源和动作。成功后返回：
+请求包含当前 session、user-POTP challenge、独立 factor response、`purpose`、资源和动作。成功后返回：
 
 ```json
 {
@@ -201,7 +211,7 @@ refresh 要求当前 session 未过 absolute expiry，且使用活跃证书 cred
 }
 ```
 
-step-up token 只能使用一次，必须与当前 `sid`、subject、资源和动作匹配，不能作为普通 bearer session 使用。
+step-up token 只能使用一次，必须与当前 `sid`、subject、资源、动作和 expiry 匹配，不能作为普通 bearer session 使用。长字符串由认证器/SDK 生成，不把它当作用户需要长期记忆的密码。
 
 ## 4. 网关集成契约
 
@@ -273,7 +283,7 @@ X-SCO-Request-Id
 | `SCO-1112` | 401 | `potp_context_invalid` | context 不存在、过期、撤销或与证书/session 不匹配 | 否，重新 provision/登录 |
 | `SCO-1113` | 401 | `potp_replayed` | POTP 对应 challenge/context 已消费 | 是，但不能原样重放 |
 | `SCO-1114` | 400 | `potp_format_invalid` | 长度、字符集或最低熵 profile 不符合 | 否 |
-| `SCO-1115` | 401 | `potp_time_window_expired` | POTP time step 超出允许窗口 | 是，获取新 nonce 后重算 |
+| `SCO-1115` | 401 | `potp_time_window_expired` | OCRA time step 或 challenge 有效期超限 | 是，获取新 challenge 后重算 |
 
 ### 5.3 Session 错误 `SCO-12xx`
 
@@ -316,14 +326,14 @@ X-SCO-Request-Id
 | `SCO-1400` | 401 | `primary_auth_failed` | 账号密码或外部 IdP 结果失败，使用泛化信息 | 否 |
 | `SCO-1401` | 423 | `account_locked` | 账号或风险策略临时锁定 | 按 Retry-After |
 | `SCO-1402` | 403 | `enrollment_not_allowed` | 当前策略不允许登记新 key | 否 |
-| `SCO-1403` | 401 | `otp_required` | 当前动作需要 step-up | 否/转 step-up |
-| `SCO-1404` | 401 | `otp_invalid` | TOTP code 错误 | 否，增加失败计数 |
-| `SCO-1405` | 401 | `otp_expired` | code 超出允许时间窗 | 否 |
-| `SCO-1406` | 401 | `otp_replayed` | timestep 已使用 | 否 |
-| `SCO-1407` | 423 | `otp_locked` | factor 失败次数达到阈值 | 按 Retry-After |
-| `SCO-1408` | 409 | `otp_rotation_conflict` | seed 轮换并发或版本冲突 | 是，重新读取状态 |
+| `SCO-1403` | 401 | `user_potp_required` | 当前动作需要 user-POTP step-up | 否/转 step-up |
+| `SCO-1404` | 401 | `user_potp_invalid` | 长字符串 user-POTP response 错误 | 否，增加失败计数 |
+| `SCO-1405` | 401 | `user_potp_expired` | user-POTP challenge 超过有效期 | 否，创建新 challenge |
+| `SCO-1406` | 401 | `user_potp_replayed` | user-POTP challenge 已使用 | 否 |
+| `SCO-1407` | 423 | `user_potp_locked` | factor 失败次数达到阈值 | 按 Retry-After |
+| `SCO-1408` | 409 | `user_potp_rotation_conflict` | user factor 轮换并发或版本冲突 | 是，重新读取状态 |
 | `SCO-1409` | 401 | `recovery_required` | 需要恢复流程或恢复码 | 否 |
-| `SCO-1410` | 401 | `user_otp_factor_invalid` | 用户二次 OTP factor 不存在、撤销或不匹配 | 否 |
+| `SCO-1410` | 401 | `user_potp_factor_invalid` | user-POTP factor 不存在、撤销或不匹配 | 否 |
 
 ### 5.6 传输、认证策略和限流错误 `SCO-16xx/20xx/30xx`
 

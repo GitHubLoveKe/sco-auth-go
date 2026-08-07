@@ -1,341 +1,306 @@
-# SCO POTP 动态令牌设计
+# SCO POTP 动态令牌 Profile
 
-## 1. 对补充设想的准确建模
+## 1. 目的和术语
 
-本方案将认证材料拆成四类，职责不混用：
+本文定义 SCO 如何使用既有的 RFC 6287 OCRA challenge-response 计算内核，而不是再定义一个“哈希加时间戳”的私有算法。`POTP` 是产品能力名称，v1 的可识别 wire profile 是 `SCO-POTP-OCRA/1`。
 
-| 材料 | 持有方 | 作用 | 是否独立生命周期 |
+SCO 同时定义一个独立的用户因子 profile `SCO-USER-OCRA/1`。两个 profile 都使用 OCRA，但密钥、上下文、生命周期、限流和撤销域完全分离。
+
+| 材料 | 持有方 | 作用 | 生命周期 |
 | --- | --- | --- | --- |
-| 客户端证书及对应私钥 | 客户端/设备 | mTLS 通道认证，以及对应用请求签名 | 是 |
-| POTP seed | 客户端安全存储 + 服务端 seed 验证上下文 | 结合时间步和服务端 nonce 生成每次不同的长随机样式动态 token | 是 |
-| 用户二次 OTP factor | 用户 + 服务端 | 登录、敏感操作的人工 step-up | 是，不能复用 POTP seed |
-| Session | 客户端携带 token + 服务端状态 | 维持会话、过期、撤销和策略上下文 | 是，不是秘密证明本身 |
+| P-256 application credential | 客户端 + SCO 公钥记录 | 对具体 HTTP 请求做非对称签名 | 独立轮换、撤销 |
+| CAM mTLS credential | native/service 客户端 + CAM/Gateway | 连接层 client authentication | CAM 管理、独立轮换 |
+| POTP seed | 客户端安全存储 + SCO/KMS | 生成设备请求级 OCRA response | 每个 session context |
+| User-POTP factor | 用户认证器 + SCO/KMS | 登录增强、step-up、恢复 | 独立轮换、撤销 |
+| Session | 客户端 cookie/token + SCO | 会话生命周期和策略上下文 | idle/absolute/撤销 |
 
-这里的“客户端证书负责签名”应准确理解为：**持有证书对应私钥的客户端执行签名**。X.509 证书本身是公钥和身份约束的载体，不能执行签名。
+OCRA response 是共享密钥 MAC，不是公钥数字签名。受保护请求默认必须同时通过 OCRA/POTP 和 P-256 HTTP Message Signature。
 
-## 2. POTP 与用户 OTP 的区别
+## 2. RFC 6287 的使用边界
 
-### 2.1 POTP 动态令牌
+RFC 6287 是 Informational 文档，定义 `OCRA = CryptoFunction(K, DataInput)`、`OCRASuite` 和 `DataInput`，但不定义 HTTP 协议。SCO 必须补充以下内容：
 
-POTP 是面向客户端/设备请求的动态 token。客户端使用 seed、时间步和服务端一次性 nonce 生成固定长度、看起来随机的字符串；时间窗口负责有效期，nonce 的原子消费负责防重放，服务端成功验证后同一 nonce 不能再次使用。
+- `Q` 如何由 challenge、session、audience 和实际 HTTP 请求生成。
+- challenge 的 TTL、purpose、绑定关系、重放检测和原子消费。
+- route profile 是否要求 POTP，以及 login/bootstrap 时没有既有 seed 的例外。
+- seed provision、KMS 保护、session 绑定、轮换和撤销。
+- 完整 HMAC 输出如何编码，以及跨语言实现的 test vectors。
 
-POTP 不是把一个长期 bearer token 换个名字，也不是简单的 `hash(seed + timestamp)`：
-
-- 必须绑定具体 session、证书、audience 和 HTTP 请求摘要。
-- 必须有服务端一次性 nonce/challenge；时间窗口不能替代 nonce 的原子消费。
-- 必须与证书签名同时通过，默认不接受 POTP 单独作为设备身份。
-
-### 2.2 用户二次 OTP
-
-用户 OTP 是独立的人工二次认证因子，用于登录加强、密钥轮换、权限提升、恢复等操作。它不能与 POTP 共用 seed、generation、计数器或撤销状态。
-
-首版可采用 RFC 6238 TOTP；如果产品明确要求用户也输入长随机字符串，可以让用户 factor 复用同一 HMAC profile，但必须使用不同的 factor ID、seed、purpose 和失败计数。两者在协议和数据模型上仍保持独立。
-
-## 3. Seed 生成的密码学边界
-
-### 3.1 关键结论
-
-`hash(客户端公钥) + 随机 salt` 都不是秘密。无论 hash 算法多强，只要 salt 和公钥可获得，任何人都可以重算同一个结果。因此不能使用下面的形式作为安全 seed：
+不能把自定义的 `domain || fields` 直接称为 OCRA DataInput。OCRA DataInput 必须遵循 RFC 6287 的结构：
 
 ```text
-seed = SHA-256(public_key_hash || salt)
+OCRASuite || 0x00 || [C] || Q(128 bytes) || [P] || [S] || [T]
 ```
 
-如果客户端需要自行计算 seed，双方必须预先拥有一个真正的共享秘密；如果只有服务端计算，则服务端必须使用 KMS/HSM 中的强密钥。两者不能靠公开公钥和公开 salt“凭空”产生共享秘密。
+v1 不使用 `C`、`P` 或 `S`；所有请求绑定字段先进入 `Q` 的摘要。实现必须按照 RFC 6287 的字节顺序和本文件的 Q 映射生成向量，不直接复制未经核验的历史示例代码。
 
-### 3.2 推荐方案：服务端生成/保护并安全下发
+## 3. 设备请求 Profile：`SCO-POTP-OCRA/1`
 
-每个 POTP context 创建时：
+### 3.1 固定参数
 
-1. 服务端从 KMS/HSM 选择版本化的 `master_key_v`，不把 key 明文放入应用配置。
-2. 使用 CSPRNG 生成 32 字节 `salt` 和不可猜测的 `token_context_id`。
-3. 首选直接使用 CSPRNG 生成 32 字节 seed；如果出于无状态重算、审计或密钥代际管理需要使用确定性 seed，则使用带域分离和上下文绑定的 HKDF：
-
-```text
-ikm  = master_key_v
-prk  = HKDF-Extract(salt, ikm)
-info = "SCO/POTP/v1" || tenant_id || cert_thumbprint || token_context_id
-seed = HKDF-Expand(prk, info, 32 bytes)
-```
-
-4. 服务端保存 seed 的 KMS envelope ciphertext，或保存确定性派生所需的 `salt`、KMS key version、context 元数据和 seed generation；不把明文 seed 写入普通数据库或 Redis。
-5. 在已经完成强认证的端到端 HTTPS/mTLS 通道中，将 seed 一次性 provision 给客户端。若公网 TLS 在网关终止，seed provision 必须继续使用到 SCO/客户端的受保护链路，网关不得读取、缓存或记录 seed。客户端必须写入平台安全存储，普通日志和持久化配置不可见。
-
-公钥 hash/证书 thumbprint、tenant 和 context 进入 `info`，作用是域隔离和绑定，不是秘密熵。`salt` 可以存储或返回，但每个 context 必须唯一且不可由调用方任意指定。客户端不需要知道服务端采用了随机生成还是哪一种派生公式，只需要拿到 seed 并按固定的 POTP profile 计算 token。
-
-### 3.3 可选方案：双方已有共享秘密
-
-如果不希望通过响应下发 seed，可以在 enrollment 阶段为设备安全配置一个共享秘密 `device_secret`，之后双方用同一 HKDF 派生 POTP seed。此时：
-
-- `device_secret` 必须通过硬件、受保护注册流程或密钥管理系统安全注入。
-- 不能把 `device_secret` 放在公钥、证书扩展、普通环境变量或客户端可读配置中。
-- 客户端证书签名 key 和 POTP 共享秘密最好由不同存储/权限保护。
-
-该方案部署复杂度更高，不作为首版默认；即使采用它，客户端也只接收最终 seed，不接收 `device_secret` 或 KDF 参数中的服务端秘密。
-
-### 3.4 不能实现的方案
-
-如果要求“服务端只保留 master key，客户端只拿公钥 hash 和随机 salt，但客户端还要独立计算相同 seed”，在没有额外共享秘密或密钥交换的情况下无法实现。这是信息论上的输入不一致，不是换一种 hash 就能解决的问题。
-
-### 3.5 生成策略建议
-
-| 方案 | 推荐度 | 说明 |
-| --- | --- | --- |
-| 服务端 CSPRNG 生成 + KMS envelope encryption | 首选 | 语义最简单，seed 真正独立随机；客户端不需要知道派生过程 |
-| KMS/HSM master + HKDF/HMAC 确定性派生 | 可选 | 便于按 context 重算；必须保留 key version、salt 和完整域分离，安全性不高于独立随机 seed |
-| `hash(cert_thumbprint || salt)` | 禁止 | 输入可公开，任何观察者都能重算，不是秘密 seed |
-| 客户端和服务端预置 `device_secret` 后派生 | 高级场景 | 可避免明文 seed provision，但需要独立的安全注入和生命周期管理 |
-
-首版建议采用第一种方案，把证书 thumbprint 作为服务端 context 绑定字段，而不是把它当作 seed 熵来源。
-
-### 3.6 Seed 交换是否需要额外加密
-
-额外加密不是必然需要，关键取决于 seed 是否在可信端到端 TLS 保护范围内：
-
-| 场景 | 建议 |
+| 参数 | v1 值 |
 | --- | --- |
-| 客户端与 SCO Auth 直接 HTTPS，且正确验证服务端证书 | TLS 已提供机密性和完整性，不再自定义字段级加密 |
-| 客户端与 SCO Auth 端到端 mTLS | TLS 之外通常不需要再加密；mTLS 额外提供客户端身份和通道绑定 |
-| TLS 在受信网关终止，网关被允许读取 seed | 技术上可依赖该链路，但应明确网关进入 seed 信任边界，禁止缓存/日志 |
-| TLS 在不应看到 seed 的代理/CDN 终止 | 使用客户端到 SCO 的端到端 TLS，或使用 HPKE/独立加密公钥封装 seed |
-| HTTP 或未验证服务端证书 | 不存在可靠的“再加密”补救；直接禁止 provision |
+| OCRASuite | `OCRA-1:HOTP-SHA256-0:QH64-T30S` |
+| K | 每个 context 独立的 32 字节随机 seed |
+| Q | 请求上下文 SHA-256 的 32 字节结果；wire 表示为小写 hex 64 字符 |
+| Q padding | 按 RFC 6287 右侧补零到 128 字节 |
+| T | `floor(unix_seconds / 30)`，8 字节 unsigned big-endian |
+| C/P/S | 不使用 |
+| response | 完整 32 字节 HMAC-SHA-256，不做十进制截断 |
+| 默认编码 | base64url，无 padding，固定 43 字符 |
+| challenge value | CSPRNG 生成 32 字节；传输使用 base64url 无 padding |
+| challenge TTL | 默认 45 秒；不得超过 route policy 上限 |
 
-如果采用应用层封装，证书的签名私钥不要兼作加密私钥。为客户端增加独立的 encryption/key-agreement key（例如 HPKE/X25519 profile），服务端用其公钥封装 seed；签名 credential 和加密 credential 分开轮换、撤销和存储。
+`HOTP-SHA256-0` 表示完整 HMAC 输出。由于历史 OCRA 实现对 `t=0` 和编码存在差异，SCO 必须在 discovery、profile 文档和向量中同时声明完整输出语义；不通过“看起来像 OCRA”来推断兼容性。
 
-Seed provision 应使用独立 endpoint 和一次性 `provision_id`，seed 放在 TLS 保护的 JSON body 中，不放在 URL、普通 response header 或 cookie 中。客户端保存后调用确认接口；服务端只在确认前的有限窗口允许 pending context，超时自动作废。
+### 3.2 请求上下文编码
 
-## 4. Seed 的生命周期粒度
-
-建议将“每次生成 seed”解释为**每个 POTP context/会话代际生成一次 seed**，而不是每个 API 请求生成一次：
-
-- 每个请求通过不同 challenge 产生不同 POTP token。
-- 登录成功、session family 刷新、证书轮换、风险事件或明确的 token context rotation 时创建新 seed。
-- 每个请求重新下发 seed 会增加泄露面、网络开销和并发状态复杂度，不能显著提升安全性。
-
-如果产品坚持每个请求新 seed，必须增加一次性安全 provision 流程；该模式应作为高风险专用 profile，而不是默认数据面模式。
-
-## 5. POTP v1 算法轮廓
-
-POTP 不是一个所有实现都默认理解的统一标准名称，因此必须把算法、编码和长度写成版本化 profile。推荐以 HMAC-SHA-256 challenge-response 为基础，并参考 RFC 6287 OCRA 的 challenge-response 思路。
-
-### 5.1 服务端 challenge
-
-challenge 绑定：
+`Q` 的输入不能依赖 JSON 字段顺序、语言默认字符串编码或代理自定义拼接。先生成以下固定顺序的 typed field 序列：
 
 ```text
-token_context_id
-nonce_id (challenge_id)
-nonce_value (challenge_value)
-sid
-cert_thumbprint
+profile
+purpose
 tenant_id
 audience
+sid
+kid
+token_context_id
+generation
+challenge_id
+challenge_value
 time_step
+method
+authority
+path
+canonical_query
+content_digest
+expires_at
+```
+
+每个字段使用以下无歧义编码：
+
+```text
+field = uint16(name_length) || ASCII(name)
+      || uint32(value_length) || value_bytes
+```
+
+字符串使用 UTF-8，整数使用 unsigned big-endian，二进制摘要使用原始 bytes；字段名称和顺序由 profile 固定，禁止重复字段。`method` 使用大写，`authority`、`path`、`canonical_query` 使用 RFC 9421 HTTP Message Signature profile 的规范化结果，`content_digest` 使用实际 body 的 SHA-256 digest。整个 field sequence 前加入固定 profile domain，然后计算：
+
+```text
+request_context_hash = SHA-256(domain || field_sequence)
+Q = lower_hex(request_context_hash)
+```
+
+SCO 在 OCRA DataInput 中使用 Q 对应的 32 字节摘要并右补零；客户端只使用服务端声明的 profile，不自行改变字段或编码。网关必须基于 rewrite 前实际请求计算这些值，不能相信客户端自报的 query/body 摘要。
+
+### 3.3 Challenge 记录
+
+服务端为每次需要 request proof 的请求创建一次性 challenge。持久记录或 KV 记录至少包含：
+
+```text
+challenge_id
+value_hash
+purpose = request
+tenant_id
+sid
+kid
+token_context_id
+generation
+audience
 method
 authority
 path
 canonical_query_hash
 content_digest
+time_step
 issued_at
 expires_at
+status = issued | consumed | expired | revoked
 ```
 
-服务端返回 `nonce_id` 和 `nonce_value`；服务端仅保存 value hash。nonce TTL 建议 30~60 秒，成功后原子消费；`time_step` 由服务端时间计算并随 profile 固定。实际有效期取 nonce expiry、time window 和签名 `expires` 三者的最早时间。
+客户端收到 `challenge_id` 和 `challenge_value` 后计算 POTP，并把 challenge ID/value、time step、context ID 和 POTP 纳入 RFC 9421 签名。服务器验证完成后，必须把 challenge 从 `issued` 原子改为 `consumed`；并发请求最多一个成功。POTP 的 30 秒时间步只提供时间上下文，不能替代这个状态转换。
 
-### 5.2 客户端 token 计算
+### 3.4 请求头和签名
 
-逻辑输入使用明确的二进制编码或 RFC 9421 的结构化字段，不能依赖 JSON 字段顺序：
-
-```text
-message = domain("SCO/POTP/v1")
-        || token_context_id
-        || nonce_id
-        || nonce_value
-        || sid
-        || cert_thumbprint
-        || audience
-        || time_step
-        || method
-        || authority
-        || path
-        || canonical_query_hash
-        || content_digest
-        || expires_at
-
-mac = HMAC-SHA-256(seed, message)
-token = encode_fixed_length(mac, alphabet, length)
-```
-
-默认 `base64url/32` profile 取 HMAC 的前 24 字节并做无 padding base64url 编码，恰好得到 32 字符和 192 bit 输出；默认 `base32/32` profile 取前 20 字节，恰好得到 32 字符和 160 bit 输出。其他长度必须在 profile 中定义精确的 bit extraction 和编码规则，不能由 SDK 自行截字符串。
-
-同一请求还必须由证书对应私钥签署。应用签名至少覆盖 `token_context_id/nonce_id`、time_step、POTP token 的摘要和同一 HTTP request components，防止 token 被从一个请求搬到另一个请求。
-
-### 5.3 固定长度和熵
-
-“指定长度”必须同时指定字符集和最低熵，不能只截取任意字符串：
-
-| 编码 | 建议长度 | 近似熵 | 适用 |
-| --- | ---: | ---: | --- |
-| base64url | 22 字符 | 132 bit 左右 | 紧凑 API token |
-| base64url | 32 字符 | 192 bit 左右 | 推荐默认 |
-| base32 | 26 字符 | 130 bit 左右 | 人工复制相对友好 |
-| base32 | 32 字符 | 160 bit | 更高余量 |
-
-首版建议 `base64url` 32 字符或 `base32` 26/32 字符，并要求有效熵不低于 128 bit。若支持自定义 alphabet，使用无偏映射/拒绝采样，禁止直接对字节做有偏的取模。不要将 6 位数字 TOTP 的长度规则套用于 POTP。
-
-### 5.4 请求字段
-
-建议使用专用头传输动态 token，并纳入签名覆盖范围：
+建议使用以下专用头；除公开的 `kid` 外均纳入敏感字段脱敏：
 
 ```text
+SCO-Key-Id: <kid>
+SCO-Audience: <route audience>
 SCO-POTP-Context: <token-context-id>
-SCO-POTP: <fixed-length-token>
-SCO-Challenge-Id: <nonce-id>
-SCO-Time-Step: <time-step>
+SCO-POTP: <base64url 43-char response>
+SCO-Challenge-Id: <challenge-id>
+SCO-Challenge: <base64url challenge value>
+SCO-Time-Step: <uint64>
+Content-Digest: sha-256=:...:
+Signature-Input: ...
+Signature: ...
 ```
 
-这些头必须加入网关和日志的敏感字段脱敏列表。不能把 token 放进 URL、Referer 或普通业务日志。
+RFC 9421 covered components 至少包含：
 
-## 6. 服务端验证顺序
+- `@method`、`@authority`、`@path`、`@query`。
+- `content-digest`（无 body 也使用固定的空内容 digest）。
+- `sco-key-id`、`sco-audience`、`sco-potp-context`、`sco-challenge-id`、`sco-challenge`、`sco-time-step`。
+- `sco-potp` 或其 SHA-256 摘要。
 
-1. 验证 TLS；若策略要求 mTLS，验证证书链、SAN、EKU、有效期和撤销状态。
-2. 根据证书指纹找到 active credential，并确认 `kid` 一致。
-3. 验证 session 状态和 session 与证书/credential 的绑定关系。session 只提供会话上下文，不替代证书证明。
-4. 验证 HTTP Message Signature，确认签名覆盖了 POTP token 摘要和完整请求上下文。
-5. 按 context 元数据和允许的 time window 重算 POTP token，使用 constant-time compare。
-6. 原子消费 nonce，并递增 context 的 `accepted_count`；任何一步失败都不得消费成功状态，成功后 nonce 不能再次使用。
-7. 根据时间/请求数阈值生成 `recommended/required` rotation 状态。
-8. 执行认证级别和 step-up policy；资源授权由外部授权层完成。
-9. 写入审计事件，返回最小身份上下文。
+P-256 签名采用 `ECDSA-SHA256`，签名字节固定为 IEEE P1363 `r || s` 64 bytes；RFC 9421 Structured Field 的 byte sequence 传输格式不能误写成无 padding 的 base64url。
 
-证书签名和 POTP token 默认必须同时满足。若某条低风险路由允许只用证书或只用 session，必须以显式、版本化、可审计的 policy 配置声明，不能由客户端协商降级。
+### 3.5 服务端验证顺序
 
-## 7. POTP Context 数据模型
+1. 检查 TLS、route profile、请求大小和内部 gateway identity。
+2. 使用 cookie/bearer 的 token hash 找到可信 session key；不信任客户端单独提交的 `sid`。
+3. 检查 session 的状态、idle/absolute expiry、版本和 credential/context 引用。
+4. 从 credential 记录取得 P-256 公钥，验证 RFC 9421 签名和完整请求上下文。
+5. 检查 POTP context 的 session、credential、generation、状态和 route policy 绑定。
+6. 仅在前置绑定和签名通过后读取/解封装对应 `seed_version` 的 seed。
+7. 按固定 OCRA suite 重算 response，使用 constant-time compare。
+8. 以 challenge ID 和 session/context 绑定条件原子消费 challenge，并更新成功计数。
+9. 评估 rotation、step-up 和撤销状态，返回最小 authentication context。
 
-POTP secret 不放在 Session 记录中，建议单独建立 `DynamicTokenContext`：
+任何失败都不应把 challenge 标为成功消费；针对明显恶意或重复请求可单独增加风险计数，但不能把内部失败细节返回给不可信调用方。
+
+## 4. Seed 生成、下发和存储
+
+### 4.1 生成
+
+首选每个 session context 独立生成 32 字节 seed：
+
+1. 由服务端或 KMS/HSM CSPRNG 生成 seed 和 32 字节 salt。
+2. 使用 KMS envelope encryption 保存 seed ciphertext；应用只获得最小的 decrypt/use 权限。
+3. 保存 `kms_key_version`、generation、context ID、salt、thumbprint 和过期/撤销元数据。
+
+若采用确定性模式，只能使用 KMS/HSM 中的强密钥作为 IKM，并用 HKDF 做域分离；`tenant_id`、certificate thumbprint、salt 和 context ID 是绑定上下文，不是秘密熵。以下方案禁止：
 
 ```text
-token_context_id
-tenant_id
-subject_id
-sid
-credential_id
-cert_thumbprint
-kms_key_version
-salt
-seed_ciphertext_or_derivation_ref
-generation
-alphabet
-token_length
-purpose
-created_at
-expires_at
-accepted_count
-rotate_after_count
-rotate_after_at
-status             active | rotating | revoked | expired
-last_used_at
+SHA-256(public_key_hash || public_salt)
 ```
 
-Session 可以引用 `token_context_id`，但不保存 seed 明文。这样 session 的职责仍是会话生命周期，POTP 的密钥和状态由独立领域管理。
+### 4.2 登录响应一次性 provision
 
-## 8. POTP 轮换和撤销
-
-### 8.1 触发条件
-
-- 新 session 或 session family 建立。
-- 证书/credential 轮换。
-- 客户端按时间、已成功请求数或本地安全策略主动请求 rotation。
-- 服务端策略、重放告警、风险事件或管理员操作触发。
-- 网络变化可以作为风险信号，但移动网络 IP 变化本身不应直接视为设备失陷；高风险时要求重新认证或撤销，而不是盲目换 seed。
-- context 接近 absolute expiry。
-
-### 8.2 轮换流程
-
-1. 使用当前证书签名 rotation intent，并携带当前 context generation、触发原因和客户端能力。
-2. 服务端创建新 `token_context_id`、salt 和 generation。
-3. 按强认证策略重新 provision 新 seed。
-4. 客户端确认已安全保存并用新 context 生成一次有效 token。
-5. 服务端原子激活新 context，给旧 context 一个短暂、明确的 grace window。
-6. grace window 到期或新 context 首次成功后撤销旧 context。
-
-并发 rotation 使用 generation compare-and-swap；旧客户端收到 `context_revoked` 后必须重新同步，不能无限尝试旧 token。
-
-### 8.3 服务端轮换通知
-
-服务端可以在认证响应或受保护响应中返回结构化通知，例如：
+登录成功且满足强认证 policy 后，响应可以包含：
 
 ```json
 {
-  "potp_rotation": {
-    "status": "recommended",
-    "reason": "request_count_threshold",
-    "current_generation": 3,
-    "rotate_before": "2026-08-07T12:30:00Z"
+  "session": {
+    "cookie_set": true,
+    "sid": "sid_01...",
+    "expires_at": "2026-08-07T20:00:00Z"
+  },
+  "potp": {
+    "profile": "SCO-POTP-OCRA/1",
+    "context_id": "ptc_01...",
+    "generation": 1,
+    "seed": "base64url-encoded-32-byte-seed",
+    "provision_id": "prov_01...",
+    "expires_at": "2026-08-07T12:01:00Z"
   }
 }
 ```
 
-通知只表示服务端策略状态，不直接携带 seed，也不能由客户端当作已完成轮换。客户端收到 `required` 后调用 provision/rotate endpoint，完成新 seed 确认；服务端状态才是最终依据。若通过响应头传递，必须只接受来自已认证的 SCO/Gateway，并纳入 SDK 的受控 header allowlist。
+响应必须 `no-store`，并在客户端确认安全写入后把 context 从 `pending` 置为 `active`。若确认超时，context 自动撤销。seed 不放在 cookie、header、URL、HTML、日志或 telemetry 中。
 
-客户端应使用随机抖动提前轮换，避免大量设备在同一时刻集中 provision。请求次数阈值由服务端记录和判断，客户端本地计数只能作为提前触发信号，不能决定服务端是否接受旧 context。
+如果登录响应经过不应接触 seed 的网关，必须使用客户端到 SCO 的端到端 TLS，或使用客户端独立的加密/key-agreement 公钥做 HPKE 封装。应用签名私钥不能兼作加密私钥。
 
-## 9. 用户二次 OTP 数据模型
+### 4.3 Session 命名空间和拆分存储
 
-用户 factor 独立保存：
+v1 的**逻辑粒度**是每个 session 一个 context；物理存储可以先按 session 命名空间实现：
 
 ```text
-factor_id
-tenant_id
-subject_id
-factor_type          totp | user-potp | recovery-code
-seed_ciphertext
-kms_key_version
-algorithm
-period_or_challenge_policy
-generation
-last_accepted_counter
-failed_attempts
-locked_until
-status
-created_at
-rotated_at
+sco:session:index:<token_hash>          -> session_key
+sco:session:<session_key>               -> session metadata hash
+sco:session:<session_key>:potp:<version> -> envelope ciphertext + KMS metadata
+sco:challenge:<challenge_id>            -> challenge hash/context/TTL
 ```
 
-用户 OTP 的 `factor_id`、seed、generation、失败计数和撤销不与 `DynamicTokenContext` 共享。step-up token 要绑定动作和资源，避免用户刚验证过一次 OTP 后被任意接口复用。
+session metadata 可包含 `subject_id`、`tenant_id`、`kid`、public-key/credential 引用、`token_context_id`、当前 seed version、policy version 和生命周期字段；seed 子键只能存 envelope ciphertext，不能存明文。所有 key 名称和 hash 应避免使用可枚举的用户标识。
 
-## 10. 失败和泄露处置
+当 session 数量或 Redis 权限边界成为瓶颈时，迁移到拆分方案：
 
-- POTP token 泄露但证书私钥未泄露：token 只能在其 challenge、session 和请求上下文内使用；立即撤销 context 仍是可选的风险响应。
-- 证书私钥泄露但 POTP seed 未泄露：撤销 credential、证书和关联 session/context，重新 enrollment。
-- 两者同时泄露：按设备完全失陷处理，撤销所有关联材料，要求用户二次认证或管理员恢复。
-- KMS master key 泄露：切换 key version、重新生成所有受影响 context，撤销旧 generation，并进行事件响应。
-- 用户 OTP 泄露：只撤销用户 factor 和相关 step-up token，不应无条件修改设备 credential，除非风险策略要求。
+- session KV：token hash、生命周期和不可敏感引用。
+- Credential store：公钥、证书 thumbprint、状态和撤销版本。
+- POTP context store/KMS：加密 seed、generation、计数和轮换状态。
+- Challenge KV：一次性 challenge 和原子消费状态。
 
-## 11. 必须冻结的 POTP 参数
+拆分只改变读取路径，不改变“先验证 session key，再验证公钥签名，最后读取 seed 并消费 challenge”的安全顺序。seed 的解密权限应与普通 session 查询权限分离，并设置短期缓存上限。
 
-- profile 名称和版本，例如 `SCO-POTP/1`。
-- HMAC 算法和 seed 长度。
-- `alphabet`、token length 和最低熵。
-- seed context 的创建时机：登录、每个 session、每次 rotation，还是高风险动作。
-- POTP 是否每个请求都必需，哪些路由可只需证书签名。
-- challenge TTL、并发消费语义和 grace window。
-- seed provision 是否只走 TLS，还是使用 HPKE/密钥交换进行二次封装。
-- 用户二次 OTP 首版采用 TOTP 还是同 profile 的独立 user-potp。
+## 5. POTP context 生命周期
 
-## 12. 推荐首版默认值
+### 5.1 状态
 
-| 项目 | 推荐值 |
-| --- | --- |
-| seed | 服务端 CSPRNG 生成 32 字节并用 KMS envelope encryption 保护；每个 POTP context 一份 |
-| salt | CSPRNG 32 字节；服务端生成，不接受客户端指定 |
-| context binding | tenant + cert thumbprint + session family + context ID |
-| token MAC | HMAC-SHA-256 |
-| token 编码 | base64url 32 字符，或 base32 32 字符 |
-| 最低熵 | 128 bit |
-| time step | 30 秒；允许最多一个窗口偏差（按网络/设备策略调整） |
-| challenge | 32 字节随机 value，TTL 45 秒，一次性原子消费 |
-| 证明组合 | mTLS/证书签名 + POTP；session 只提供会话状态 |
-| 用户二次 OTP | 独立 RFC 6238 TOTP factor，step-up token 一次性且动作绑定 |
-| seed 轮换 | 新 context 首次成功后撤销旧 context，最多短暂 grace window |
-| 轮换通知 | 服务端返回结构化 `recommended/required` 状态；客户端带抖动主动轮换 |
+```text
+pending -> active -> rotating -> active
+   |         |          |
+   +-------> revoked <---+
+                         |
+                       expired
+```
+
+- `pending`：seed 已生成或登录响应已发出，但客户端尚未确认安全保存。
+- `active`：可以为符合 route policy 的请求生成 response。
+- `rotating`：新旧 generation 在明确的短 grace window 内协作。
+- `revoked`：不可恢复使用，只能重新 provision。
+- `expired`：超过 session/context absolute expiry。
+
+### 5.2 轮换
+
+触发条件包括 session 重建、credential 轮换、时间/请求数阈值、风险事件、管理员操作和 context 接近过期。流程为：
+
+1. 当前 credential 签署 rotation intent，带当前 generation 和原因。
+2. 服务端创建新的 context、generation 和 seed，并以一次性安全响应 provision。
+3. 客户端确认保存，并使用新 context 完成一次有效 request proof。
+4. 服务端原子激活新 context；旧 context 只保留短暂、固定上限的 grace window。
+5. 新 context 首次成功或 grace 到期后撤销旧 context。
+
+并发轮换使用 generation compare-and-swap。客户端收到 `required` 后不能无限尝试旧 seed；必须重新读取 context 状态或进入 recovery。
+
+## 6. 用户因子 Profile：`SCO-USER-OCRA/1`
+
+### 6.1 计算和绑定
+
+user factor 使用独立的 32 字节随机 `user_seed` 和 OCRA suite `OCRA-1:HOTP-SHA256-0:QH64`。服务端为 login、credential enrollment、敏感操作或 recovery 创建短 TTL challenge，客户端把下列固定字段编码后计算 SHA-256 作为 Q：
+
+```text
+profile
+tenant_id
+subject_id 或 login_transaction_id
+factor_id
+generation
+purpose
+audience
+resource
+action
+challenge_id
+challenge_value
+expires_at
+```
+
+response 为完整 HMAC-SHA-256 的 base64url 无 padding 43 字符。challenge 成功后原子消费；同一 factor 的失败计数、锁定、撤销、审计和恢复码独立维护。user-POTP 不用于普通每请求数据面，除非 route policy 明确要求 step-up。
+
+### 6.2 安全和可用性边界
+
+- 长字符串由认证器、SDK 或受控 UI 生成/粘贴，不作为用户长期记忆的密码。
+- 恢复码只显示一次、以哈希保存、单次消费，并触发审计和通知。
+- factor 丢失时使用另一 credential、外部 IdP 或管理员恢复；不能把 POTP seed 当作 user factor 恢复材料。
+- 如果未来需要离线、时间同步的数字码，应单独定义 RFC 6238 profile，不修改 `SCO-USER-OCRA/1` 语义。
+
+## 7. 路由、失败和安全不变量
+
+- `public-static` 资源不创建 session，不接受或反射认证头，响应可安全缓存。
+- `/api/**`、`/auth/**`、`/iam/**` 的受保护路由默认 fail-closed；profile 变更只能由服务端版本化 policy 发布。
+- Redis/KV、KMS、credential store、IdP、policy store 或 gateway attestation 无法可靠验证时，不得把失败转换为 allow。
+- challenge 只能在 purpose、tenant、audience、session、kid、context、time step 和 HTTP 摘要完全匹配时消费一次。
+- token、seed、private key、challenge 明文和完整签名不得进入 URL、日志、错误详情、指标 label 或下游身份头。
+- 认证 context 不等于授权结论；resource/action/role 由外部授权层处理。
+
+## 8. 需要交付的验证产物
+
+- RFC 6287 OCRA DataInput、P-256 RFC 9421 签名和 `Content-Digest` 的跨语言正负向量。
+- 路径/query/body/重复 header/代理 rewrite/Unicode 边界的 canonicalization 与拒绝向量。
+- challenge 并发消费、session fixation、refresh reuse、context rotation、撤销传播和故障 fail-closed 测试。
+- 浏览器 WebCrypto non-extractable key、cookie/CSRF、CSP/Trusted Types 和 XSS 风险验证。
+- CAM trust bundle、SAN/EKU、证书过期/撤销、TLS 终止和可信 gateway envelope 测试。
+
+## 9. 评审结论
+
+当前方案适合进入原型和协议冻结，但前提是把 OCRA profile、路由策略和 session/context 存储从“实现建议”提升为版本化契约。首版不应同时追求浏览器 mTLS、Ed25519、TOTP、多种 seed 派生和无状态缓存；先交付 P-256 + OCRA、session cookie、CAM 管理的 native mTLS、可插拔身份源和网关可信边界，能显著降低实现分歧和安全误配。

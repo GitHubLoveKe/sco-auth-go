@@ -1,6 +1,6 @@
 # sco-auth-go
 
-SCO Zero-Trust Auth：面向 API、客户端 SDK 和网关的证书签名、POTP 动态令牌与会话认证方案。
+SCO Zero-Trust Auth：面向 API、客户端 SDK 和网关的 P-256 应用签名、OCRA challenge-response、POTP 动态令牌与会话认证方案。
 
 当前仓库处于**方案设计阶段**，本轮不包含服务或 SDK 实现。
 
@@ -17,14 +17,17 @@ SCO Zero-Trust Auth：面向 API、客户端 SDK 和网关的证书签名、POTP
 - [CAM 与网关认证流水线](docs/08-cam-gateway-auth-pipeline.md)
 - [实施 TODO](TODO.md)
 
-根目录的 [原始架构草案](sco架构.md) 保留作为需求来源；与补充设计冲突时，以专题文档和 `TODO.md` 中冻结的决策为准。
+根目录的 [原始架构草案](sco架构.md) 保留作为需求来源；与补充设计冲突时，以 [架构评审与设计决策](docs/00-architecture-review.md) 的本轮基线、专题文档和 `TODO.md` 为准。
 
 ## 方案摘要
 
-- **Certificate**：客户端持有证书对应私钥，对登录和 HTTP 请求签名。
-- **CAM/RA**：mTLS 模式下 SCO 作为 RA 负责认证和 CSR 校验，独立 CAM 管理 CA/HSM、签发和撤销；客户端私钥不上传。普通 HTTPS/Web 不强制客户端证书。
-- **POTP**：seed 首选由服务端 CSPRNG 生成并由 KMS 保护（也可由 KMS/HSM 按证书 thumbprint、随机 salt 和 context 派生），客户端只把 seed 当作不透明秘密，再结合服务端一次性 challenge 生成固定长度动态 token。
-- **User OTP**：独立的用户二次认证因子，用于登录和敏感操作 step-up。
-- **Session**：只负责会话生命周期、刷新、撤销和策略上下文，不替代证书或 OTP proof。
-- **Gateway**：Nginx/APISIX 作为 TLS 和认证执行点，SCO Auth 作为统一认证验证点。
-- **Authorization**：SCO 只输出认证上下文，业务资源授权由网关、业务服务或独立授权层负责。
+- **Application credential**：首版默认 P-256 ECDSA-SHA-256，兼容 WebCrypto；浏览器使用不可导出的应用密钥，不把浏览器 mTLS 当作默认前提。
+- **CAM/RA**：CAM 模块独立维护企业 CA/HSM、mTLS 证书签发、续期、吊销和 trust/revocation feed；SCO 作为 RA 做身份绑定和 CSR proof，客户端私钥不上传。
+- **POTP**：首版采用 `SCO-POTP-OCRA/1`，以 RFC 6287 OCRA-1/HMAC-SHA-256 为计算内核；服务端 challenge、HTTP 绑定和原子消费由 SCO profile 补充定义。
+- **路由策略**：静态 `js/css/png` 等公开资源不要求 POTP；`/api/**`、`/auth/**`、`/iam/**` 的受保护路由默认要求 session、P-256 请求签名和 POTP，登录引导流程按专门 profile 例外处理。
+- **Seed**：首次强认证成功后的登录响应中一次性下发，客户端写入 WebCrypto/OS 安全存储；刷新和普通接口不重复下发。
+- **User OTP**：独立的长字符串 `SCO-USER-OCRA/1` 因子，用于登录增强、敏感操作和恢复，不复用 POTP seed，也不采用 6/8 位 TOTP。
+- **Identity source**：通过 `IdentityProvider` 接口预留本地账号、LDAP/AD、OIDC 等接入；核心只消费已验证的身份断言，不把具体目录实现写死。
+- **Session**：浏览器默认 `Secure; HttpOnly` opaque cookie；原生/服务 SDK 使用安全存储中的 opaque bearer。seed 和私钥始终与 session token 分开保存。
+- **Gateway**：Nginx/APISIX 负责 TLS/mTLS 终止和 route profile enforcement，SCO Auth 负责统一认证验证；CAM 不进入每请求数据面。
+- **Authorization**：SCO 只输出 authentication context，资源、动作、角色和数据权限由网关、业务服务或独立授权层负责。

@@ -2,321 +2,312 @@
 
 ## 1. 协议原则
 
-- 所有受保护操作都绑定 `purpose`、`audience`、证书 credential、POTP context、session 和具体请求上下文。
-- challenge 由服务端生成，值使用 CSPRNG，成功验证后只能消费一次。
-- 在协议语义中，request challenge 即一次性 `nonce`；nonce 负责防重放，POTP 的 `time_step/有效期` 负责时间窗口，两者不可互相替代。
-- 签名使用标准 HTTP Message Signatures（RFC 9421）语义；SCO 只定义覆盖字段和策略，不自定义密码学算法。
-- 时间戳只用于缩短有效期，不能替代随机 challenge。
-- API 返回中不包含私钥、session 原文以外的长期秘密或用户 OTP seed；POTP seed 只在强认证后的显式 provision 响应中一次性提供。
-- 认证成功不等于授权成功；SCO 输出认证上下文，最终资源权限由网关、业务服务或独立授权层决定。
+- 所有认证 proof 绑定 `purpose`、`tenant`、`audience`、credential、session、POTP context 和实际 HTTP 请求。
+- challenge value 由服务端 CSPRNG 生成，成功后只能原子消费一次；时间步只负责有效期上下文。
+- 设备请求使用 `SCO-POTP-OCRA/1`，并与 P-256 RFC 9421 HTTP Message Signature 同时验证。
+- 用户二次认证使用独立 `SCO-USER-OCRA/1`，不复用设备 seed 或状态。
+- HTTP 规范化和 body digest 必须按实际接收请求计算；不能信任客户端提交的 canonical string 或身份头。
+- 认证成功不等于授权成功。SCO 输出 authentication context，资源授权由网关、业务服务或独立 PDP 决定。
+- 静态 `js/css/png` 等 `public-static` 资源不带 POTP；受保护 `/api/**`、`/auth/**`、`/iam/**` 默认按 `request-protected` 执行，bootstrap 接口按专门 profile 处理。
 
-## 2. 编码和标识
+## 2. 版本、编码和算法
 
-| 项目 | 规则 |
+| 项目 | v1 规则 |
 | --- | --- |
-| 协议版本 | `SCO/1`；不兼容变更升级主版本 |
-| `kid` | 服务端分配的 opaque certificate/credential ID；同时保存证书公钥 thumbprint |
-| `sid` | 服务端 session 标识，不作为 bearer secret |
-| `challenge_id` | 不透明、不可猜测的标识，不能用自增或可推导序列 |
-| challenge value | 至少 16 字节，推荐 32 字节，使用 base64url 无 padding 传输 |
-| POTP token | 由 POTP context 和 challenge 计算的固定长度字符串；默认 base64url 32 字符或 base32 32 字符 |
-| 签名和摘要 | base64url 无 padding；正文摘要使用 SHA-256，格式由 HTTP Message Signatures profile 统一定义 |
-| 时间 | API 使用 RFC 3339 UTC；签名参数使用明确的 Unix 秒或毫秒，版本内固定一种 |
-| 字符串 | 方法大写；authority、path、query 和 header 按 profile 规范化；拒绝歧义编码和重复安全头 |
+| 协议版本 | `SCO/1` |
+| 应用签名 | RFC 9421，ECDSA P-256 + SHA-256 |
+| P-256 签名编码 | IEEE P1363 `r || s`，64 bytes；不接受未声明的 DER 转换 |
+| `kid` | 服务端分配的 opaque credential ID；另保存 SPKI/JWK thumbprint |
+| `sid` | session 标识，不是 bearer secret |
+| challenge ID | opaque、不可猜测、与 value 分离 |
+| challenge value | 32 bytes CSPRNG，传输为 base64url 无 padding |
+| POTP profile | `SCO-POTP-OCRA/1`，suite `OCRA-1:HOTP-SHA256-0:QH64-T30S` |
+| POTP response | 完整 HMAC 32 bytes，默认 base64url 无 padding 43 字符 |
+| user factor | `SCO-USER-OCRA/1`，独立 seed、factor ID 和 challenge |
+| HTTP digest | SHA-256 `Content-Digest`，按 RFC 9530/HTTP profile 处理 |
+| 时间 | RFC 3339 UTC；OCRA T 使用 8-byte Unix time-step |
 
-## 3. HTTP 签名 Profile
+RFC 6287 是 OCRA 的计算规范，不是 HTTP 认证规范。SCO profile 必须声明 Q 的生成、OCRA DataInput 字节顺序、输出编码和错误处理，并提供自有向量；不把任意 HMAC 拼接公式称为 OCRA。
 
-首版使用 RFC 9421 HTTP Message Signatures，避免自定义 canonicalization。SCO profile 至少覆盖以下组件：
+## 3. Route authentication policy
+
+| profile | 典型路由 | 要求 |
+| --- | --- | --- |
+| `public-static` | `*.js`、`*.css`、`*.png`、字体、公开 favicon | 仅 TLS；不要求 session、签名或 POTP，允许公共缓存。 |
+| `login-bootstrap` | login challenge、login、首次 seed 返回 | TLS、login challenge、P-256 key proof、primary identity；按策略可要求 user-POTP。 |
+| `signed-only` | 明确列出的低风险幂等读取 | session、一次性 challenge、P-256 签名；不带 POTP。 |
+| `request-protected` | `/api/**`、受保护 `/auth/**`、`/iam/**` | session、P-256 签名、OCRA/POTP、请求 challenge；高风险再 step-up。 |
+| `mtls-request-protected` | 服务间/企业设备/管理入口 | `request-protected` + CAM mTLS、trust/revocation 检查。 |
+
+profile 由服务端依据 route、tenant、audience 和 policy version 选择，客户端不能通过缺少头部协商降级。`/auth` 目录下的登录、provision、recovery 等接口可能使用不同 purpose；没有 seed 的 bootstrap 阶段不能要求先提供 POTP。
+
+## 4. HTTP Message Signature Profile
+
+首版使用 RFC 9421，不自定义 signature base。SCO profile 至少覆盖：
 
 - `@method`
 - `@authority`
 - `@path`
 - `@query`
-- `content-digest`（有 body 时必须存在；无 body 时使用约定的空内容摘要）
+- `content-digest`（无 body 使用固定空内容 digest）
+- `sco-key-id`
+- `sco-audience`
+- `sco-potp-context`（需要 POTP 时）
 - `sco-challenge-id`
 - `sco-challenge`
-- `sco-audience`
-- `sco-potp-context`
-- `sco-potp` 或其摘要
-- `sco-time-step`
+- `sco-time-step`（需要 POTP 时）
+- `sco-potp` 或其 SHA-256 摘要（需要 POTP 时）
 
-签名参数至少包含：
+签名参数至少包含 `created`、`expires`、`keyid` 和 `alg`。`expires` 不得晚于 challenge、session 和 route policy 的最早截止时间。
 
-- `created`：签名创建时间。
-- `expires`：不超过 challenge 或 session 允许的有效期。
-- `keyid`：当前 `kid`。
-- `alg`：allowlist 中的算法。
+P-256 签名使用 WebCrypto 可生成的 ECDSA SHA-256 key，签名字节固定为 raw P1363 `r || s` 64 bytes。RFC 9421 的 `Signature`/`Signature-Input` 使用 Structured Fields 语法；byte sequence 采用其规定的 base64 表示，不能把所有字段笼统写成 base64url。
 
-服务端必须基于实际接收到的 HTTP 请求重新计算 covered components，不能直接信任客户端提交的“规范化字符串”。以下情况直接拒绝：
+服务端和网关必须从实际请求重新计算 covered components，并拒绝：
 
 - 方法、authority、路径或 query 在代理链上存在无法解释的改写。
-- `Content-Digest` 与实际 body 不一致。
-- 同一安全 header 出现多个值且 profile 未定义合并规则。
-- 签名算法不在租户或服务策略 allowlist 中。
-- `created`、`expires`、challenge TTL 或服务器时钟容差任一项超限。
+- `Content-Digest` 与实际 body 不一致，或 body 无法可信重算。
+- 同一安全 header 重复出现且 profile 未定义合并规则。
+- 签名算法、曲线、keyid 或时间参数不在 allowlist。
+- 客户端伪造 `X-Forwarded-*`、证书属性或内部身份头。
 
-## 4. Challenge 设计
+## 5. Challenge 设计
 
-### 4.1 Challenge 字段
+### 5.1 记录和绑定
 
 服务端内部记录至少包含：
 
 ```text
 challenge_id
 value_hash
-purpose              login | request | step-up | key-rotation | potp-provision
+purpose              login | request | step-up | key-rotation | seed-confirm
 tenant_id
-subject_id           optional for anonymous login challenge
-sid                  optional for pre-session challenge
-kid                  optional, required for bound request challenge
-token_context_id     required for request POTP challenge
+subject_id           optional for anonymous login
+session_key          optional before session creation
+kid                  optional for bootstrap, required for bound request
+token_context_id     required for request POTP
+generation
 audience
 method
 authority
 path
-query_hash
+canonical_query_hash
 content_digest
-time_step
+time_step            optional for user-POTP
 issued_at
 expires_at
 status               issued | consumed | expired | revoked
 ```
 
-服务端只需要保存 `value_hash`，不必持久化明文 challenge value。challenge 发放要按 IP、subject hint、tenant、session 和设备维度限流，防止通过 challenge endpoint 放大资源消耗。
+服务端只保存 `value_hash`，不必把明文 value 写入持久库。challenge endpoint 按 IP、tenant、subject hint、session、credential、audience 和 purpose 限流；匿名 login challenge 不泄露账号存在性。
 
-### 4.2 原子消费
+### 5.2 原子消费
 
-验证流程必须满足：
+1. 先检查格式、大小和基础策略，避免任意无效请求放大资源消耗。
+2. 验证 session、credential、签名和 POTP/context 绑定。
+3. 以 `challenge_id + session_key/kid + purpose` 为条件，把 `issued` compare-and-set 为 `consumed`。
+4. 只有一个并发验证可以成功；其他请求返回稳定 replay 业务码。
+5. 过期、撤销或已消费 challenge 不恢复、不延长、不重新绑定。
 
-1. 先解析和验证签名格式，避免无效请求任意消耗 challenge。
-2. 验证 session、credential、上下文和签名。
-3. 以 `challenge_id + session/kid` 为条件原子地把状态从 `issued` 改为 `consumed`。
-4. 并发请求只有一个成功；其他请求返回 `SCO-1104`。
-5. 过期 challenge 不恢复、不复用、不延长。
+Redis 可使用 Lua、事务或等价的 compare-and-delete/CAS 语义，禁止 `GET` 后再独立 `DEL`。
 
-Redis 可使用 Lua/事务或等价的 compare-and-delete 语义；不能使用先 `GET` 再 `DEL` 的非原子组合。
+## 6. 服务发现
 
-### 4.3 为什么不用雪花 ID
-
-雪花 ID 可以用于数据库主键或日志排序，但其时间、节点和序列通常可推测，不能提供安全随机性。SCO 将“唯一标识”和“不可预测秘密”分开：`challenge_id` 便于索引，value 负责抗猜测，二者都不使用自增序列作为安全依据。
-
-## 5. 服务发现
-
-`GET /.well-known/sco` 返回公开能力和策略摘要，例如：
+`GET /.well-known/sco` 返回公开能力和策略摘要：
 
 ```json
 {
   "protocol": "SCO/1",
   "issuer": "https://auth.example.com",
-  "challenge_endpoint": "/v1/auth/challenges",
-  "login_endpoint": "/v1/auth/login",
-  "supported_algorithms": ["ed25519", "p256"],
-  "transport": {"https_required": true, "mtls": "optional"},
-  "challenge_ttl_seconds": 45,
-  "policy_version": "2026-01"
+  "supported_profiles": [
+    "login-bootstrap",
+    "signed-only",
+    "request-protected",
+    "mtls-request-protected"
+  ],
+  "signature": {
+    "profile": "sco-http-rfc9421-p256-1",
+    "algorithms": ["ecdsa-p256-sha256"],
+    "signature_encoding": "p1363-raw-64"
+  },
+  "potp": {
+    "profile": "SCO-POTP-OCRA/1",
+    "ocra_suite": "OCRA-1:HOTP-SHA256-0:QH64-T30S",
+    "response_encoding": "base64url-43"
+  },
+  "identity_providers": ["ldap", "oidc"],
+  "transport": {"https_required": true, "mtls": "route-dependent"},
+  "policy_version": "auth-policy-1"
 }
 ```
 
-发现文档不能包含账号是否存在、内部地址、密钥材料或可绕过策略的开关。客户端应拒绝未知的必需协议版本和不在本地安全 allowlist 中的算法。
+发现文档不能包含 seed、私钥、内部地址、账号是否存在或可关闭安全校验的开关。客户端只接受配置的可信 issuer，并拒绝未知的必需 profile/算法。
 
-## 6. 登录流程
+## 7. 登录和 seed 下发
 
-### 6.1 首次登录和已有 credential
+### 7.1 登录流程
 
 ```text
-Client SDK                 SCO Auth                 Identity Provider / Store
+Client SDK                 SCO Auth                 IdentityProvider/CAM
     |                          |                              |
     |-- GET discovery -------->|                              |
     |-- POST login challenge ->|                              |
     |<-- challenge ------------|                              |
     |                          |                              |
-    |  sign(login context,     |                              |
-    |      certificate, kid)   |                              |
-    |-- POST login ------------>|                              |
-    |                          |-- verify password/IdP ------->|
-    |                          |<-- credential decision --------|
-    |                          |-- atomically create session ->|
-    |<-- opaque session + level-|                              |
+    |-- sign login context --->|                              |
+    |                          |-- verify primary identity ->|
+    |                          |<-- verified assertion -------|
+    |                          |-- create session/context --->|
+    |                          |-- optional CAM/credential -->|
+    |<-- session + one-time seed|                              |
 ```
 
-登录请求在 TLS 内传送账号凭据，并携带：
+login 请求在 TLS 内传送账号密码或外部身份的一次性结果，并携带：
 
-- `kid`、证书/CSR 或 credential 引用、签名算法和公钥 thumbprint。
-- `challenge_id`、challenge value 和登录 purpose。
-- 覆盖账号标识、tenant、audience 和登录上下文的签名。
-- 密码或外部 IdP 的一次性授权结果；不写入日志，不通过 query 传递。
+- `tenant`/issuer context、`kid`、公钥或已登记 credential 引用。
+- login challenge ID/value、purpose、audience。
+- 覆盖 login transaction、tenant、audience、key ID 和 primary auth binding 的 P-256 签名。
+- 如策略要求，独立 user-POTP response；不把密码或长期 access token 放入 query。
 
-服务端处理规则：
+服务端规则：
 
-1. 验证 challenge 的 purpose、tenant、audience 和 TTL。
-2. 验证证书链/用途、证书公钥、算法和签名。
-3. 对已有 credential，要求 `kid + thumbprint` 与登记记录匹配且状态为 active。
-4. 对新 credential，不因“验签成功”自动授予永久信任；进入显式 enrollment 策略，可要求 OTP、管理员批准或外部 IdP 强认证。
-5. 账号密码失败、credential 不存在和签名失败对不可信调用方尽量返回统一错误，避免账号枚举。
-6. 所有成功登录都创建新的 session，并使符合策略的旧 session 失效或保留。
+1. 检查 challenge purpose、tenant、audience、TTL 和一次性状态。
+2. 验证 P-256 key proof；已有 credential 必须 active 且 thumbprint/keyid 匹配。
+3. 新 credential 进入显式 enrollment，不能因“公钥验签成功”自动获得永久账号信任。
+4. 调用配置的 `IdentityProvider` 获取已验证 subject；失败、未知账号和签名错误对外使用泛化错误。
+5. 所有成功登录创建全新的 session，防止 session fixation。
+6. 创建 session-scoped POTP context，并在符合强认证策略的响应中一次性返回 seed。
 
-### 6.2 登录响应
+### 7.2 登录响应
 
-登录成功后，服务端按策略创建或恢复一个 POTP context，首选用 CSPRNG 生成并由 KMS 保护 seed（也可使用 KMS/HSM 派生），再在强认证的安全通道中执行一次性 provision。响应只返回：
+```json
+{
+  "request_id": "req_01...",
+  "session": {
+    "sid": "sid_01...",
+    "auth_level": "p256+primary-auth",
+    "idle_expires_at": "2026-08-07T12:30:00Z",
+    "absolute_expires_at": "2026-08-07T20:00:00Z"
+  },
+  "potp_provision": {
+    "profile": "SCO-POTP-OCRA/1",
+    "context_id": "ptc_01...",
+    "generation": 1,
+    "seed": "base64url...",
+    "provision_id": "prov_01...",
+    "confirm_before": "2026-08-07T12:01:00Z"
+  },
+  "policy_version": "auth-policy-1"
+}
+```
 
-- 一次性 session token（通过安全 cookie 或 TLS 响应体返回）。
-- `sid`、`kid`、subject 的非敏感标识和认证级别。
-- idle/absolute 过期时间、策略版本和 request ID。
-- POTP seed 只在明确的首次 provision 响应中返回；普通登录和刷新不重复返回。
-- 如果需要用户二次 step-up，只返回要求和后续流程地址，不返回用户 OTP seed。
+响应 `Cache-Control: no-store`。浏览器 session 通过 `Secure; HttpOnly; SameSite` cookie 设置，seed 只交给 WebCrypto/受控 auth worker，原生客户端交给 OS secure store。普通 login、refresh、API 响应不重复返回 seed。
 
-浏览器默认使用 `Secure; HttpOnly; SameSite=Lax/Strict` cookie，并根据跨站业务配置 CSRF token；原生和服务 SDK 使用受保护的 opaque bearer 存储。session token 不放入 localStorage、URL 或普通日志。
+如果 seed 经过不可信 TLS 终止点，必须改用 client-to-SCO 直连或 HPKE 封装；不因为 gateway 自身使用 mTLS 就默认允许它读取、缓存或记录 seed。
 
-## 7. 受保护请求流程
+## 8. 受保护请求流程
 
-### 7.1 标准两步流程
-
-SDK 将 challenge 往返隐藏在请求抽象中：
+### 8.1 标准流程
 
 ```text
-Client                     Gateway / API                 SCO Auth
-  |                              |                          |
-  |-- POST challenge (context) ----------------------------->|
-  |<----------------------------- challenge ----------------|
-  |                                                          |
-  |-- API request + session + HTTP signature ---------------->
-  |                              |-- verify subrequest ----->|
-  |                              |<-- allow + identity ------|
-  |<----------------------------- downstream response -------|
+Client                    Gateway/API                 SCO Auth
+  |                            |                          |
+  |-- POST challenge ----------+------------------------->|
+  |<---------------------------+-- challenge -------------|
+  |                            |                          |
+  |-- API + cookie + OCRA + P-256 signature ------------->|
+  |                            |-- trusted verify -------->|
+  |                            |<-- allow/step-up/deny ----|
+  |<---------------------------+-- downstream response ---|
 ```
 
-`POST /v1/auth/challenges` 的 request context 至少包含：
+request challenge 的上下文至少包含：
 
 ```json
 {
   "purpose": "request",
   "audience": "orders-api",
-  "token_context_id": "ptc_123",
+  "token_context_id": "ptc_01...",
   "method": "POST",
   "authority": "api.example.com",
   "path": "/v1/orders",
-  "query_hash": "...",
+  "canonical_query": "status=open",
   "content_digest": "sha-256=:...:"
 }
 ```
 
-已有 session 的 challenge/nonce 请求通过 Authorization cookie/header 认证，并绑定当前证书 `kid` 和 `token_context_id`。服务端返回 `challenge_id`、value、`time_step`、过期时间和 POTP/签名 profile。客户端使用对应 seed、nonce 和 time window 计算固定长度 POTP token，再对完全相同的请求上下文和 token 摘要进行证书私钥签名。
+客户端按 [POTP Profile](06-potp-dynamic-token-profile.md) 计算 43 字符 response，再对同一请求签名。POTP token 不能从一个 URL、audience、body 或 session 搬到另一个上下文。
 
-### 7.2 网关验证顺序
+### 8.2 网关验证顺序
 
-1. 确定真实请求元数据和配置的 `audience`；`resource/action` 由外部授权层使用，不作为 SCO 身份判断的来源。
-2. 删除并拒绝客户端自行设置的内部身份头。
-3. 验证 TLS/mTLS 状态和可信代理链。
-4. 解析 session token，检查 hash、状态、idle/absolute expiry、版本和绑定关系。
-5. 查找证书 credential，检查链、状态、算法、thumbprint 和可选 mTLS 绑定。
-6. 查找 POTP context，检查 generation、状态、session/certificate 绑定和 token policy。
-7. 验证 RFC 9421 证书私钥签名和时间参数。
-8. 按 context 和允许的 time window 重算 POTP token，constant-time 比较后原子消费 nonce/challenge，并更新 context 请求计数。
-9. 根据时间/请求数策略附带 `recommended/required` rotation 通知。
-10. 根据认证策略必要时要求独立用户 OTP step-up，并输出最小认证上下文。
-11. 由网关/业务服务/独立授权层完成资源授权，再记录完整审计关联。
+1. 根据 route 配置确定 profile 和 audience；不能从客户端 header 推断 resource/action。
+2. 清理并拒绝客户端伪造的内部身份头。
+3. 验证外部 TLS/mTLS 和可信 gateway 到 SCO 的内部 mTLS/envelope。
+4. 查找 session token hash，检查 session 状态、版本、idle/absolute expiry 和绑定关系。
+5. 查找 credential 公钥，验证 P-256 RFC 9421 签名、key ID 和请求 canonicalization。
+6. 如果 profile 要求 POTP，查找 session-scoped context，解封装相应 seed，重算 OCRA response。
+7. 原子消费 challenge，并更新 session/context 的必要状态。
+8. 按 policy 返回 `valid`、`step-up` 或 `deny`，只输出最小身份上下文。
+9. 网关/业务服务/独立 PDP 再执行资源授权。
 
-签名校验失败不应泄露“session 存在但 key 不匹配”等内部状态。对外返回稳定业务码，对内审计记录细分原因。
+`public-static` 不进入上述数据面；`signed-only` 跳过 POTP 但仍使用一次性 challenge；`login-bootstrap` 使用 login challenge 和 primary/user factor，不依赖未建立的 request context。
 
-### 7.3 性能模式
+## 9. Session refresh、注销和撤销
 
-首版采用每请求 challenge + POTP + 证书签名，优先保证语义清晰。后续可以增加以下优化，但不能改变安全约束：
+### 9.1 Refresh
 
-- SDK 预取多个仅绑定到同一 session/kid/token context/audience 的 challenge。
-- 对不需要 body 的幂等请求使用短期 challenge lease。
-- 使用短期 access token 降低 session 查询，但仍需证书签名、POTP proof 和明确的撤销传播上限。
+- refresh 必须使用当前 session、active credential 和符合 profile 的 request proof；route policy 可要求 user-POTP。
+- 服务端原子轮换 token，旧 token 进入 reuse detection。
+- refresh 不自动重新下发 POTP seed；如果 context 仍 active，沿用当前 context；如果 context 丢失或风险升高，进入 rotation/recovery。
+- absolute expiry 到期后必须重新 login/bootstrap，不能无限滑动延长。
 
-任何缓存都不能让同一个一次性 challenge 通过两次，也不能按 URL 单独缓存认证成功结果。
+### 9.2 Logout 和批量撤销
 
-## 8. Session 刷新、注销和撤销
+`POST /v1/auth/logout` 撤销当前 session，重复调用幂等。密码重置、外部 IdP 撤销、credential 泄露或管理员操作可以撤销 subject 下的全部 session，并按策略级联撤销 POTP context。
 
-### 8.1 Refresh
+### 9.3 Credential 撤销
 
-- refresh 必须携带当前 session、有效证书签名和 POTP proof；低风险例外必须由显式 policy 声明。
-- 服务端原子轮换 token，旧 token 进入 reuse detection 状态。
-- 只能在 absolute expiry 前刷新，不能通过无限滑动绕过最长生命周期。
-- 权限、设备或密钥状态发生变化时，refresh 重新计算认证级别和策略。
+撤销 credential 后，新 challenge 不再发放；关联 session/context 立即标记 revoked 或在约定传播时间内失效。正在使用的 challenge 不能绕过 credential 状态检查；恢复必须重新 enrollment。
 
-### 8.2 Logout
+## 10. Credential enrollment 和轮换
 
-`POST /v1/auth/logout` 默认撤销当前 session；管理员或用户主动执行“全部设备注销”时，撤销 subject 下所有 session。注销接口即使重复调用也应幂等返回。
+1. 通过 primary identity、已有 credential、user-POTP 或管理员恢复完成强认证。
+2. 客户端本地生成 P-256 key 和 CSR/公钥，提交 thumbprint；私钥不上传。
+3. SCO 创建 pending credential，验证 proof-of-possession，并按策略调用 CAM issue。
+4. SCO 校验 CAM 返回证书的 SPKI、SAN、EKU、issuer、有效期和撤销版本。
+5. 客户端用新 key 完成 activation proof；通过后原子切换 credential 为 active。
+6. 服务端创建新的 session-scoped POTP context，并按 login/provision profile 一次性下发 seed。
 
-### 8.3 Credential 撤销
+证书轮换由 SDK 提前触发，CAM 负责签发/吊销，SCO 负责绑定/激活和 session 影响，Gateway 负责 trust/revocation feed 更新。旧 credential/context 的 overlap 必须短、可审计、有截止时间。
 
-撤销 credential 后：
+## 11. User-POTP 和 step-up
 
-- 新 challenge 不再向其发放。
-- 关联 session 立即标记 revoked 或在约定传播时间内失效。
-- 正在使用的 challenge 必须不能绕过 credential 状态检查。
-- 记录原因、操作者和审计事件；恢复只能走重新 enrollment，不能直接把 revoked 状态改回 active。
+- `/v1/auth/step-up/verify` 为具体 login 或动作创建 user challenge。
+- 客户端使用独立 user factor seed 按 `SCO-USER-OCRA/1` 生成长 response。
+- 服务端校验 factor 状态、purpose、subject、resource/action、TTL，并原子消费 user challenge。
+- 成功后返回一次性 step-up token，绑定 `sid + subject + purpose + resource + action + expires_at`。
+- step-up token 不能当普通 session bearer，也不能用于另一个动作或资源。
+- factor 失败计数、锁定、rotation、recovery code 和管理员解锁单独审计。
 
-## 9. Credential enrollment 和轮换
-
-### 9.1 Enrollment
-
-1. 通过密码、外部 IdP、管理员或恢复流程完成 primary authentication。
-2. 客户端生成新密钥并提交 CSR/证书元数据和公钥 thumbprint；私钥不上传。
-3. 服务端创建 `pending` credential，发出绑定 challenge，并按策略调用 CAM 签发证书。
-4. 客户端用新证书对应私钥完成 proof-of-possession；必要时由当前 credential 再签一次确认。
-5. 策略检查通过后原子切换为 `active`，创建审计事件。
-6. 服务端创建新的 POTP context，首选生成随机 seed 并用 KMS 保护，再在安全 provision 流程中交给客户端。
-
-### 9.2 Rotation
-
-- 旧证书私钥签署 rotation intent，新证书私钥签署 proof-of-possession。
-- 新旧证书和 POTP context 的重叠时间应短且有明确上限；默认不超过数分钟，不以“1~2 个周期”作为无界规则。
-- 同一 session 内的并发轮换使用版本号或状态机防止覆盖。
-- 旧证书失效后不能继续刷新旧 session/context；客户端丢失旧 key 时进入恢复流程。
-
-## 10. POTP 和用户二次 OTP 流程
-
-### 10.1 POTP provision
-
-- 首选服务端使用 CSPRNG 独立生成 seed，并用 KMS envelope encryption 保护；若需要确定性重算，再用 KMS/HSM master、证书 thumbprint、随机 salt 和 `token_context_id` 通过 HKDF/HMAC 派生。
-- 公钥 hash 和 salt 只承担上下文隔离；不能使用 `hash(public_key_hash || salt)` 作为唯一 seed 来源。
-- seed 在强认证后的端到端 HTTPS/mTLS 通道中一次性 provision；客户端写入平台安全存储，普通登录、刷新和 API 响应不重复返回。
-- 如果 TLS 在不可信网关终止，改用客户端到 SCO 的端到端 TLS 或独立 HPKE 封装；不复用证书签名 key 作为加密 key。
-- 服务端保存 context metadata、KMS key version 和必要的加密/派生引用，不把 seed 明文放进 Session。
-
-### 10.2 POTP request proof
-
-- 服务端为具体请求签发 challenge；客户端根据 `seed + challenge + request context` 计算固定长度 POTP token。
-- token 默认使用 HMAC-SHA-256 结果编码为 base64url/base32，最低熵 128 bit；详细长度和编码见 [POTP 动态令牌设计](06-potp-dynamic-token-profile.md)。
-- 客户端同时使用证书私钥签署请求和 POTP token 摘要；服务端两者都验证通过后才原子消费 challenge。
-- POTP context、证书 credential 和 Session 独立管理；撤销任一项都能阻断请求。
-
-### 10.3 用户二次 OTP
-
-- 用户 factor 使用独立 seed、factor ID、generation、失败计数和撤销状态，不能复用 POTP seed。
-- 首版建议 RFC 6238 TOTP，周期 30 秒、SHA-256、最多一个时间窗口偏差；若使用长字符串 user-potp，必须另行定义 profile。
-- 服务端按 factor 原子记录已接受 timestep/response，拒绝重复使用。
-- 成功验证后签发绑定 `sid + purpose + resource + expires_at` 的一次性 step-up token，不永久改变 Session 的认证级别。
-- 失败次数、锁定、恢复码和管理员解锁都必须可审计。
-
-### 10.4 Rotation
-
-POTP context 轮换在新 context 首次成功使用后撤销旧 context；用户 OTP seed 只在明确的短暂迁移窗口内 overlap。两种轮换都不能修改证书签名 key，也不能把旧 Session 无限延长。
-
-## 11. 重试、并发和异常
+## 12. 重试、并发和异常
 
 | 场景 | SDK 行为 | 服务端行为 |
 | --- | --- | --- |
-| challenge 获取超时 | 安全地重新获取 | 原 challenge 到期后自然失效 |
-| 签名请求网络超时 | 不自动重放非幂等请求；允许调用方查询结果或使用 idempotency key | 已消费 challenge 不恢复 |
-| 收到 challenge replay | 丢弃本地 challenge，重新获取并记录事件 | 原子拒绝并增加风险计数 |
-| session 过期 | 进入 refresh/login 状态机 | 返回 401 和稳定业务码 |
-| 认证服务不可用 | 受保护请求 fail-closed | 返回可重试的 503，不泄露后端细节 |
-| 客户端时钟偏差 | 使用服务端 `server_time` 校准；超过阈值提示 | 记录 clock skew，拒绝超窗签名 |
-| 下游 5xx | 仅对幂等请求或带 idempotency key 的请求重试 | challenge 仍只消费一次 |
+| challenge 获取超时 | 重新获取，不复用未知状态的 value | 原 challenge 自然过期 |
+| 签名请求网络超时 | 非幂等请求不自动重放；使用查询/idempotency key | 已消费 challenge 不恢复 |
+| challenge replay | 丢弃本地 challenge，重新获取并告警 | 原子拒绝并记风险事件 |
+| session 过期 | refresh 或重新 login | 返回 401 稳定业务码 |
+| KMS/KV/IdP 不可用 | 受保护请求 fail-closed，按 retryable 规则退避 | 返回 503/504，不返回内部原因 |
+| 客户端时钟偏差 | 使用 challenge 返回的 `time_step/server_time` 校准 | 按 challenge issued/expires 和 profile 校验 |
+| 下游 5xx | 仅对幂等或带 idempotency key 请求重试 | challenge 仍只消费一次 |
 
-## 12. mTLS 与应用签名组合
+## 13. mTLS 与应用签名组合
 
-- mTLS 在连接层证明客户端拥有 client certificate，并提供加密和设备/工作负载通道身份。
-- 证书对应私钥在应用层签名中绑定具体 HTTP 请求，POTP 则提供另一套动态 proof，解决连接复用、代理转发和请求重放问题。
-- 两者同时启用时，session 只保存证书/context 引用和生命周期状态；证书变更需要重新绑定或执行明确的轮换流程。
-- TLS 在网关终止时，网关必须通过受认证的内部链路传递验证后的证书属性；不能让客户端直接伪造 `X-Client-Cert`。
-- 客户端证书需有 `clientAuth` EKU、受信 CA、有效期和撤销策略；短期证书优于长期静态证书。
+mTLS 证明连接上的 client certificate，P-256 应用签名绑定具体 HTTP 请求，OCRA/POTP 绑定服务端一次性 challenge。三者互补但不互相替代：
 
-## 13. HTTP 开发模式
+- `request-protected` 可以在没有 mTLS 的浏览器 HTTPS 上工作。
+- `mtls-request-protected` 额外要求 CAM trust chain、SAN/EKU、有效期和撤销 freshness。
+- TLS 在网关终止时，网关只能通过内部受认证链路传递可信证书属性；不能让客户端伪造 `X-Client-Cert`。
 
-HTTP 只允许满足全部条件的本地开发场景：loopback 地址、非生产配置、测试账号、无真实密码/seed/生产 token。SDK 默认对非 loopback HTTP 拒绝连接，并在日志中明确标记开发降级。任何部署到共享网络、容器网络或测试环境外部入口的场景都必须使用 HTTPS。
+## 14. HTTP 开发模式
+
+HTTP 仅允许 loopback、非生产、测试账号、测试 seed 和不出网的协议测试。SDK 默认拒绝共享网络、容器入口和真实租户使用 HTTP；任何真实密码、session、POTP seed 或生产证书都不能在该模式传输。

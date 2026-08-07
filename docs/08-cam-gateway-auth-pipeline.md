@@ -4,7 +4,7 @@
 
 ## 1. 架构决策
 
-证书签发和生命周期由独立的 `CAM`（CA Manager）负责；SCO Auth 不持有 CA 私钥，只作为认证注册方调用 CAM。默认 mTLS 请求先由 Nginx/APISIX 完成 TLS 层证书预检，再交给 SCO Auth 完成证书绑定、请求签名、POTP、nonce 和 session 验证。
+证书签发和生命周期由独立的 `CAM`（CA Manager）负责；SCO Auth 不持有 CA 私钥，只作为 RA 调用 CAM。native/service 的 mTLS 请求先由 Nginx/APISIX 完成 TLS 层证书预检，再交给 SCO Auth 完成 credential 绑定、P-256 请求签名、OCRA/POTP、challenge 和 session 验证。公网浏览器默认不要求 mTLS，使用 WebCrypto P-256 application credential。
 
 ```text
 Client
@@ -17,8 +17,8 @@ Nginx / APISIX
   v
 SCO Auth
   | 4. credential/certificate binding and status
-  | 5. application signature + POTP time window
-  | 6. nonce atomic consume + session validation
+  | 5. P-256 application signature + OCRA/POTP
+  | 6. challenge atomic consume + session validation
   v
 External authorization / Downstream service
 
@@ -30,9 +30,9 @@ SCO Auth -- internal mTLS --> CAM
 
 | 组件 | 负责 | 不负责 |
 | --- | --- | --- |
-| CAM | CA/HSM、证书策略、签发、续期、吊销、序列号、CRL/OCSP、trust bundle | 用户密码、session、POTP、业务授权 |
-| SCO Auth | 请求码、用户/设备认证、CSR proof、CAM 调用、credential、POTP、nonce、session、认证结果 | CA 私钥、TLS 握手、业务资源权限 |
-| Nginx/APISIX | TLS/mTLS 终止、CA bundle 预检、原始请求捕获、内部认证调用、头清理 | 用户密码、seed、CA 私钥、credential 真相源 |
+| CAM | CA/HSM、证书策略、签发、续期、吊销、序列号、CRL/OCSP、trust/revocation feed | 用户密码、session、POTP、业务授权 |
+| SCO Auth | 请求码、IdentityProvider、用户/设备认证、CSR proof、CAM 调用、application credential、POTP、challenge、session、认证结果 | CA 私钥、TLS 握手、业务资源权限 |
+| Nginx/APISIX | TLS/mTLS 终止、CAM trust bundle 预检、原始请求捕获、route profile enforcement、内部认证调用、头清理 | 用户密码、seed、CA 私钥、credential 真相源 |
 | 业务授权层 | resource/action/role/data policy | 证书签发和认证材料生命周期 |
 
 SCO 与 CAM 的关系是 RA 到 CA Manager：SCO 对“谁可以申请哪类证书”负责，CAM 对“CSR 是否符合证书策略，以及如何安全签发”负责。CAM 不能仅凭 SCO 传入的任意 SAN/role 无条件签发，仍需独立执行算法、EKU、SAN namespace、有效期和 CA policy allowlist。
@@ -49,9 +49,11 @@ SCO 与 CAM 的关系是 RA 到 CA Manager：SCO 对“谁可以申请哪类证�
 - trust bundle/feed 的分发签名 key 与 CA certificate signing key 分离，降低分发系统被攻破时的 CA 风险。
 - 支持 root/intermediate 轮换的旧新 trust overlap、激活时间、撤销时间和回滚窗口。
 
+证书轮换责任固定为：SDK 在证书接近过期时生成新 P-256 key/CSR 并发起请求，SCO 作为 RA 验证绑定和激活，CAM 使用 HSM 签发/吊销，Gateway 热更新 trust/revocation feed。客户端只携带 CAM 的公有 trust bundle，不携带 CA 私钥，也不能在请求中指定任意 CA。
+
 ### 3.2 CAM 不应承担
 
-- 不接收最终客户端的密码、session token、POTP seed 或用户 OTP。
+- 不接收最终客户端的密码、session token、POTP seed 或 user-POTP。
 - 不直接相信客户端提交的 user/client metadata。
 - 不向客户端返回私钥，也不为普通客户端生成可导出的私钥。
 - 不维护业务角色或资源授权；证书只放稳定 subject/device/service identity。
@@ -150,11 +152,11 @@ SCO 必须校验响应证书公钥与 CSR SPKI 一致、SAN/用途符合申请�
 3. Access/auth phase：chain depth、issuer/profile、SAN namespace 与当前 virtual host/route tenant 约束。
 4. Access/auth phase：检查可用的 CRL/OCSP/revocation cache，并记录 bundle/revocation version。
 
-证书预检失败直接在 TLS/网关层拒绝，不创建 SCO session，也不进入 POTP/nonce 校验。
+证书预检失败直接在 TLS/网关层拒绝，不创建 SCO session，也不进入 POTP/challenge 校验。
 
 ### 6.2 Web/非 mTLS 路由
 
-只验证服务端 TLS，不要求 client certificate。Gateway 根据 route authentication profile 将请求交给 SCO，使用 WebCrypto/WebAuthn credential、session、POTP/nonce 等应用层证明；不能因为没有 client certificate 就伪装成 mTLS 通过。
+只验证服务端 TLS，不要求 client certificate。Gateway 根据 route authentication profile 将请求交给 SCO，使用 WebCrypto P-256 application credential、session、OCRA/POTP/challenge 等应用层证明；不能因为没有 client certificate 就伪装成 mTLS 通过。静态 `js/css/png` 等 `public-static` 路由不进入 POTP 验证。
 
 ## 7. Gateway 到 SCO 的可信证书上下文
 
@@ -189,11 +191,11 @@ SCO 只接受配置的 gateway identity，校验内部 mTLS、envelope signature
 1. 请求大小/格式/速率限制，以及 Gateway 内部 mTLS 和 attestation。
 2. authentication profile、audience、trust bundle/revocation version 是否满足最低策略。
 3. 根据 certificate thumbprint/serial 查找 credential，检查 active/expiry/revoked、tenant/subject/device 绑定。
-4. 默认确认应用层签名 key 与 mTLS leaf certificate SPKI 完全一致；若平台采用独立 signing credential，则确认该 credential 已由 CAM/SCO 明确绑定到同一 subject/device，防止“证书 A + 未授权签名 key B”拼接。
+4. 默认确认应用层签名 key 与登记 application credential 一致；mTLS profile 在平台允许时再要求与 leaf certificate SPKI 一致。若平台采用独立 signing credential，则确认该 credential 已由 CAM/SCO 明确绑定到同一 subject/device，防止“证书 A + 未授权签名 key B”拼接。
 5. 基于 rewrite 前的 canonical request 验证 RFC 9421 应用签名和 body digest。
 6. 验证 session 仅作为当前会话上下文，并检查 credential/POTP context 关联。
-7. 按 seed、nonce、time step 和请求上下文重算 POTP，constant-time 比较。
-8. 原子消费 nonce、递增 context accepted count，并生成 seed rotation 状态。
+7. 按 seed、challenge、time step 和请求上下文重算 OCRA/POTP，constant-time 比较。
+8. 原子消费 challenge、递增 context accepted count，并生成 seed rotation 状态。
 9. 返回 `authenticated/step-up/deny` 和最小认证上下文；业务授权在 SCO 之外执行。
 
 Gateway 只做“证书能否进入认证流水线”的预检，SCO 才做“该证书是否属于当前 credential/session，以及请求证明是否完整”的最终认证。两层不能互相替代。
@@ -216,9 +218,10 @@ Gateway 只做“证书能否进入认证流水线”的预检，SCO 才做“�
 | --- | --- |
 | CAM 网络入口 | 内部网络 + mTLS + service identity allowlist |
 | CA 私钥 | HSM/KMS non-exportable key |
-| client certificate | 短期证书，`clientAuth` + `digitalSignature`，不含业务 role |
+| client certificate | CAM 短期证书，P-256、`clientAuth` + `digitalSignature`，不含业务 role |
+| application signing | P-256 ECDSA-SHA-256，WebCrypto 兼容，P1363 raw 64 bytes |
 | Gateway 预检 | chain、expiry、EKU/KeyUsage、SAN/profile、revocation cache |
-| SCO 最终认证 | credential binding、SPKI match、signature、POTP、nonce、session |
+| SCO 最终认证 | credential binding、SPKI match、P-256 signature、OCRA/POTP、challenge、session |
 | trust bundle | CAM 签名、版本化、原子更新、旧新链受限 overlap |
 | revocation | Gateway 短期缓存 + SCO credential 实时状态；高风险可查询 CAM |
 | 内部证书上下文 | Gateway mTLS + signed envelope；默认只传 thumbprint/serial/version |
