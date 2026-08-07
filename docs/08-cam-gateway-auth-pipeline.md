@@ -1,0 +1,224 @@
+# CAM 与网关认证流水线
+
+本文细化 [传输模式、客户端证书与代理边界](07-transport-certificate-proxy.md) 中的 CAM 调用和 mTLS 数据面顺序。
+
+## 1. 架构决策
+
+证书签发和生命周期由独立的 `CAM`（CA Manager）负责；SCO Auth 不持有 CA 私钥，只作为认证注册方调用 CAM。默认 mTLS 请求先由 Nginx/APISIX 完成 TLS 层证书预检，再交给 SCO Auth 完成证书绑定、请求签名、POTP、nonce 和 session 验证。
+
+```text
+Client
+  | HTTPS+mTLS
+  v
+Nginx / APISIX
+  | 1. TLS handshake
+  | 2. CA chain / expiry / EKU / revocation-cache precheck
+  | 3. capture original request before rewrite
+  v
+SCO Auth
+  | 4. credential/certificate binding and status
+  | 5. application signature + POTP time window
+  | 6. nonce atomic consume + session validation
+  v
+External authorization / Downstream service
+
+SCO Auth -- internal mTLS --> CAM
+          issue / renew / revoke / status / trust-bundle
+```
+
+## 2. 组件边界
+
+| 组件 | 负责 | 不负责 |
+| --- | --- | --- |
+| CAM | CA/HSM、证书策略、签发、续期、吊销、序列号、CRL/OCSP、trust bundle | 用户密码、session、POTP、业务授权 |
+| SCO Auth | 请求码、用户/设备认证、CSR proof、CAM 调用、credential、POTP、nonce、session、认证结果 | CA 私钥、TLS 握手、业务资源权限 |
+| Nginx/APISIX | TLS/mTLS 终止、CA bundle 预检、原始请求捕获、内部认证调用、头清理 | 用户密码、seed、CA 私钥、credential 真相源 |
+| 业务授权层 | resource/action/role/data policy | 证书签发和认证材料生命周期 |
+
+SCO 与 CAM 的关系是 RA 到 CA Manager：SCO 对“谁可以申请哪类证书”负责，CAM 对“CSR 是否符合证书策略，以及如何安全签发”负责。CAM 不能仅凭 SCO 传入的任意 SAN/role 无条件签发，仍需独立执行算法、EKU、SAN namespace、有效期和 CA policy allowlist。
+
+## 3. CAM 职责
+
+### 3.1 密钥与证书管理
+
+- Root/intermediate CA key 只位于 HSM/KMS 或专用签名设施，应用配置和数据库不出现私钥明文。
+- 管理 issuer、serial、SKI/AKI、证书 profile、SAN namespace、KeyUsage、EKU 和最大有效期。
+- 签发 client certificate、内部服务证书及必要的 intermediate chain；不同用途使用独立 profile/中间 CA。
+- 管理 CA 和 client certificate 的 renew、revoke、suspend（如确有需要）和审计。
+- 发布版本化、签名的 trust bundle、CRL/OCSP 或等价 revocation feed。
+- trust bundle/feed 的分发签名 key 与 CA certificate signing key 分离，降低分发系统被攻破时的 CA 风险。
+- 支持 root/intermediate 轮换的旧新 trust overlap、激活时间、撤销时间和回滚窗口。
+
+### 3.2 CAM 不应承担
+
+- 不接收最终客户端的密码、session token、POTP seed 或用户 OTP。
+- 不直接相信客户端提交的 user/client metadata。
+- 不向客户端返回私钥，也不为普通客户端生成可导出的私钥。
+- 不维护业务角色或资源授权；证书只放稳定 subject/device/service identity。
+
+## 4. SCO 到 CAM 调用契约
+
+CAM API 仅允许 SCO/受控管理员通过内部 mTLS 和服务身份访问。建议内部接口：
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| POST | `/internal/v1/certificates/issue` | 根据已验证 CSR 和 certificate profile 签发证书 |
+| POST | `/internal/v1/certificates/{serial}/renew` | 使用新 CSR 续期/轮换证书 |
+| POST | `/internal/v1/certificates/{serial}/revoke` | 吊销证书并发布 revocation version |
+| GET | `/internal/v1/certificates/{serial}/status` | 查询证书状态和 revocation reason |
+| GET | `/internal/v1/trust-bundles/{profile}` | 获取签名、版本化 trust bundle 和有效窗口 |
+| GET | `/internal/v1/revocations/{profile}` | 获取 CRL/增量撤销 feed 或 OCSP 配置 |
+
+### 4.1 Issue 请求
+
+```json
+{
+  "enrollment_transaction_id": "enr_01...",
+  "idempotency_key": "idem_01...",
+  "tenant_id": "tenant_a",
+  "subject_id": "sub_123",
+  "credential_id": "cred_123",
+  "certificate_profile": "client-mtls-v1",
+  "csr": "-----BEGIN CERTIFICATE REQUEST-----...",
+  "requested_identity": {
+    "uri_san": "sco://tenant_a/subjects/sub_123/devices/dev_456"
+  },
+  "requested_ttl_seconds": 86400,
+  "sco_attestation": "signed-ra-context"
+}
+```
+
+CAM 必须重新验证 CSR 自签名、SPKI 算法/长度、SAN namespace、profile、TTL 和 SCO 服务身份。`subject_id` 或 SAN 不能由客户端绕过 SCO 直接指定。
+
+### 4.2 Issue 响应
+
+```json
+{
+  "certificate": "-----BEGIN CERTIFICATE-----...",
+  "intermediate_chain": ["-----BEGIN CERTIFICATE-----..."],
+  "serial": "...",
+  "certificate_thumbprint": "sha256:...",
+  "spki_thumbprint": "sha256:...",
+  "issuer_id": "cam-int-client-01",
+  "trust_bundle_version": "tb-client-42",
+  "not_before": "2026-08-07T12:00:00Z",
+  "not_after": "2026-08-08T12:00:00Z"
+}
+```
+
+SCO 必须校验响应证书公钥与 CSR SPKI 一致、SAN/用途符合申请，并将 serial/thumbprint/issuer/profile/generation 写入 pending credential。客户端用新私钥完成 activation proof 后，SCO 才将 credential 标记 active。
+
+### 4.3 幂等和故障
+
+- `enrollment_transaction_id + idempotency_key + CSR thumbprint` 唯一确定一次签发。
+- CAM 重试必须返回同一签发结果或明确冲突，不能重复生成多张无关联证书。
+- 请求码在 SCO 中使用 `issued -> reserved -> consumed`；CAM 临时失败只允许同一 transaction 重试。
+- CAM 不可用时，新的 issue/renew/revoke 请求失败；已有证书的认证可在 trust/revocation cache 未超过安全上限时继续。
+
+## 5. Trust Bundle 与撤销传播
+
+### 5.1 CAM 发布
+
+每个 trust bundle 包含：
+
+- `profile`、`version`、root/intermediate certificates。
+- `not_before`、`not_after`、overlap 和 minimum accepted version。
+- revocation feed/CRL/OCSP endpoint、revocation version 和 next update。
+- CAM 对 bundle metadata 的数字签名。
+
+### 5.2 Gateway 消费
+
+- Nginx/APISIX 只从认证的 CAM 分发通道或受控配置系统加载 bundle，校验版本和签名后原子热更新。
+- 轮换期同时信任明确列出的旧/新 intermediate，超过 deadline 移除旧链。
+- Gateway 可以缓存 CRL/OCSP/撤销 feed，但缓存 freshness 超过 policy 上限时 mTLS 路由 fail-closed 或进入明确的受限模式。
+- 不在每个请求同步调用 CAM；使用签名 trust/revocation feed，避免 CAM 成为数据面单点。
+
+### 5.3 SCO 消费
+
+- SCO 持有 CAM 同源的 certificate metadata 和 revocation version，用于 credential 状态与证书 serial/thumbprint 绑定。
+- Gateway 的“chain valid”只是预检结果；SCO 仍检查 credential 是否 active、是否属于当前 tenant/subject/session、是否已被本地或 CAM 撤销。
+- 高风险操作可要求最新 revocation version 或直接查询 CAM status；普通数据面使用有明确最大陈旧时间的本地缓存。
+
+## 6. Nginx/APISIX 证书预检
+
+### 6.1 mTLS 路由
+
+预检分为 TLS handshake 和网关 access/auth phase：
+
+1. TLS handshake：client certificate 是否由当前 CAM trust bundle 的受信链签发。
+2. TLS handshake：certificate validity、签名算法、key strength、`clientAuth` EKU、必要 KeyUsage、TLS 版本和 cipher policy。
+3. Access/auth phase：chain depth、issuer/profile、SAN namespace 与当前 virtual host/route tenant 约束。
+4. Access/auth phase：检查可用的 CRL/OCSP/revocation cache，并记录 bundle/revocation version。
+
+证书预检失败直接在 TLS/网关层拒绝，不创建 SCO session，也不进入 POTP/nonce 校验。
+
+### 6.2 Web/非 mTLS 路由
+
+只验证服务端 TLS，不要求 client certificate。Gateway 根据 route authentication profile 将请求交给 SCO，使用 WebCrypto/WebAuthn credential、session、POTP/nonce 等应用层证明；不能因为没有 client certificate 就伪装成 mTLS 通过。
+
+## 7. Gateway 到 SCO 的可信证书上下文
+
+Gateway 终止 mTLS 后，SCO 看不到原始 TLS peer。Gateway 必须删除客户端提交的所有 `X-SCO-*`、`X-Client-Cert*`、`SSL-Client-*`、`X-Forwarded-*` 同名字段，再通过内部 mTLS/签名 envelope 提供：
+
+```json
+{
+  "gateway_id": "gw_01",
+  "authentication_profile": "mtls-potpsig-v1",
+  "tls": {
+    "mtls_verified": true,
+    "certificate_thumbprint": "sha256:...",
+    "spki_thumbprint": "sha256:...",
+    "serial": "...",
+    "issuer_id": "cam-int-client-01",
+    "uri_sans": ["sco://tenant_a/subjects/sub_123/devices/dev_456"],
+    "not_after": "2026-08-08T12:00:00Z",
+    "trust_bundle_version": "tb-client-42",
+    "revocation_version": "rv-client-99"
+  },
+  "original_request_hash": "sha-256=:...:",
+  "gateway_signature": "..."
+}
+```
+
+SCO 只接受配置的 gateway identity，校验内部 mTLS、envelope signature、时间和 `original_request_hash`。hash 只是 rewrite 前请求的绑定证明，不能替代 SCO 验签所需的 canonical method/authority/path/query/body digest 和客户端 signature input；这些字段必须透明传递，或由 Gateway 在边缘完成客户端验签后把结果纳入内部 envelope。默认不通过普通 HTTP header 转发完整 PEM certificate；SCO 根据 thumbprint/serial 查询已登记 credential，避免 header 注入、编码和尺寸问题。
+
+## 8. SCO 深度验证顺序
+
+通过 Gateway 预检后，SCO 按以下顺序验证：
+
+1. 请求大小/格式/速率限制，以及 Gateway 内部 mTLS 和 attestation。
+2. authentication profile、audience、trust bundle/revocation version 是否满足最低策略。
+3. 根据 certificate thumbprint/serial 查找 credential，检查 active/expiry/revoked、tenant/subject/device 绑定。
+4. 默认确认应用层签名 key 与 mTLS leaf certificate SPKI 完全一致；若平台采用独立 signing credential，则确认该 credential 已由 CAM/SCO 明确绑定到同一 subject/device，防止“证书 A + 未授权签名 key B”拼接。
+5. 基于 rewrite 前的 canonical request 验证 RFC 9421 应用签名和 body digest。
+6. 验证 session 仅作为当前会话上下文，并检查 credential/POTP context 关联。
+7. 按 seed、nonce、time step 和请求上下文重算 POTP，constant-time 比较。
+8. 原子消费 nonce、递增 context accepted count，并生成 seed rotation 状态。
+9. 返回 `authenticated/step-up/deny` 和最小认证上下文；业务授权在 SCO 之外执行。
+
+Gateway 只做“证书能否进入认证流水线”的预检，SCO 才做“该证书是否属于当前 credential/session，以及请求证明是否完整”的最终认证。两层不能互相替代。
+
+## 9. 故障策略
+
+| 故障 | 行为 |
+| --- | --- |
+| CAM issue/renew 不可用 | 新签发/续期返回 503；已有有效证书不受影响 |
+| CAM revoke 不可用 | SCO 先本地标记 credential revoked 并拒绝；后台重试 CAM 吊销，产生高优先级告警 |
+| Gateway trust bundle 过期 | mTLS route fail-closed；不回退到仅 session/POTP |
+| Gateway revocation cache 短暂过期 | 按认证 profile 的最大陈旧时间处理；高风险 route fail-closed |
+| SCO certificate cache 失效 | 实时查询持久 credential/CAM status；无法确认则 fail-closed |
+| Gateway attestation 无效 | SCO 返回 `untrusted_proxy_context/gateway_attestation_invalid` |
+| CAM root/intermediate 轮换异常 | 保留经过审批的 overlap；禁止客户端自行提供新 root 绕过 |
+
+## 10. 推荐默认值
+
+| 项目 | 默认 |
+| --- | --- |
+| CAM 网络入口 | 内部网络 + mTLS + service identity allowlist |
+| CA 私钥 | HSM/KMS non-exportable key |
+| client certificate | 短期证书，`clientAuth` + `digitalSignature`，不含业务 role |
+| Gateway 预检 | chain、expiry、EKU/KeyUsage、SAN/profile、revocation cache |
+| SCO 最终认证 | credential binding、SPKI match、signature、POTP、nonce、session |
+| trust bundle | CAM 签名、版本化、原子更新、旧新链受限 overlap |
+| revocation | Gateway 短期缓存 + SCO credential 实时状态；高风险可查询 CAM |
+| 内部证书上下文 | Gateway mTLS + signed envelope；默认只传 thumbprint/serial/version |
