@@ -25,18 +25,39 @@
 - [x] **credential 绑定**：v1 application signing credential 与 CAM mTLS credential 使用两个独立 P-256 key，并由 SCO 显式绑定；同 SPKI 复用后续另建 profile。
 - [x] **CAM/mTLS**：CAM 维护 CA/HSM、issue/renew/revoke、trust bundle 和 revocation feed；SCO 作为 RA，Gateway 终止/预检外部 mTLS 后通过内部 mTLS/envelope 调 SCO。
 
+## P0：框架定位和可行性门禁
+
+> 本节来自[框架化评估与实施建议](docs/09-framework-assessment.md)。先用原型和数据验证关键假设，再冻结协议和铺开横向模块；安全参数不能为了实现便利而隐式降级。
+
+- [ ] **P0** 明确 SCO v1 是高保证请求认证框架，而不是通用身份平台或 OAuth/OIDC 替代品；列出首批使用方、必要攻击模型和明确非目标。
+- [ ] **P0** 冻结“核心能力 / 参考适配器 / 可选增强”矩阵；确认 User-POTP、真实 CAM、第二个 Gateway 和正式 LDAP/OIDC adapter 是否阻塞核心 MVP。
+- [ ] **P0** 完成最小纵向原型：test IdentityProvider、initial enrollment、login/session/seed-confirm、一次 `request-protected` 请求、并发 replay 拒绝和 logout/revoke；原型阶段允许使用内存 repository 和测试 secret protector。
+- [ ] **P0** 为 browser、native、service 分别建立 session token、P-256 key、POTP seed 和终端失陷的攻击收益矩阵，说明双 proof 的独立收益、剩余风险和 route profile 选择依据。
+- [ ] **P0** 验证浏览器 seed provision/import 到 non-extractable WebCrypto key 的完整流程，记录 seed 暂存、同源 XSS 可调用边界、auth origin 和 Gateway 信任边界。
+- [ ] **P0** 建立可量化性能预算：目标 RPS、p50/p95/p99、challenge 额外 RTT、每请求 KV/KMS 操作数、body digest/缓冲上限、热点 session 和批量撤销成本。
+- [ ] **P0** 用原型压测每请求 challenge、P-256 + OCRA 验证和 challenge CAS；在数据达标前不把 challenge 预取、验证缓存或多区域方案写入 v1 基线。
+- [ ] **P0** 冻结 v1 HTTP 支持矩阵：body 大小、流式上传、chunked、压缩、重复 header、原始 query、path rewrite 和内部重编码；无法可靠验签的模式必须显式拒绝。
+- [ ] **P0** 在 Nginx/APISIX 中选择一个首发参考 Gateway；第二个实现必须复用同一 conformance suite，不与核心闭环并行铺开。
+- [ ] **P0** 首个实现只创建纵向闭环所需的内聚包；出现第二个实现、平台隔离或明确测试替换需求后再提取接口，禁止 Redis/KMS/Gateway 私有类型泄漏到协议核心。
+
+### 建议执行顺序
+
+1. **Gate A：定位与可行性**：完成本节的场景、范围、浏览器安全和性能原型。
+2. **Gate B：协议内核**：完成安全参数、Go/TypeScript 向量、schema、OpenAPI 和 conformance runner。
+3. **Gate C：最小纵向闭环**：用测试适配器跑通 enrollment 到 request proof，不并行实现全部 P1 组件。
+4. **Gate D：生产参考实现**：接入生产 KV/KMS、一个 Gateway 和最小 Go/TypeScript SDK。
+5. **Gate E：可选增强**：按已确认需求交付 User-POTP、CAM/mTLS、第二个 Gateway、正式身份源和多区域能力。
+
 ## P0：协议和安全参数冻结
 
 - [ ] **P0** 冻结 `SCO-POTP-OCRA/1`：suite `OCRA-1:HOTP-SHA256-0:QH64-T30S`、Q typed-field 编码、DataInput 字节顺序、完整 HMAC 输出和 base64url 43 字符。
 - [ ] **P0** 核对 RFC 6287 `t=0`、Q hex/padding 和已知 errata，完成 Go/TypeScript 独立实现的字节级互操作评审。
-- [ ] **P0** 冻结 `SCO-USER-OCRA/1`：独立 suite、Q 字段、challenge TTL、factor 状态、失败锁定、recovery code 和 step-up token 语义。
 - [ ] **P0** 冻结 RFC 9421 P-256 profile：covered components、`@method/@query` 原样语义、P1363 signature value/Structured Field 编码、`created/expires` Unix Integer、`Content-Digest`、代理 canonicalization 和签名有效期。
 - [ ] **P0** 冻结 route profile 表：`public-static`、`initial-enrollment`、`challenge-issue`、`login-bootstrap`、`signed-only`、`request-protected`、`mtls-request-protected` 的完整路径 allowlist 和 bootstrap 例外。
 - [ ] **P0** 冻结 seed 登录响应：每新 session 一次、`login_transaction_id + Idempotency-Key`、pending/active/revoked 状态、seed-confirm、确认超时、受控 Gateway 信任边界和 TLS passthrough 方案。
 - [ ] **P0** 冻结 session/context schema：token hash index、internal session key、subject/credential 引用、`seed_version -> ciphertext/ref`、TTL 和拆分存储迁移边界。
 - [ ] **P0** 冻结验证顺序：session key、P-256 公钥/签名、context metadata、KMS seed、OCRA、challenge CAS；禁止客户端 `sid` 直接选择内部对象。
 - [ ] **P0** 冻结 `IdentityProvider` SPI：输入、verified assertion、subject link/unlink、assurance level、provider failure、LDAP/OIDC 账号恢复责任。
-- [ ] **P0** 冻结 CAM certificate profile：P-256、SAN namespace、EKU/KeyUsage、有效期、mTLS 终止、revocation freshness 和轮换责任。
 - [x] **P0** 冻结 native/service v1 不复用 mTLS leaf SPKI；application signing 与 mTLS credential 两套 P-256 key，通过显式 subject/device 绑定。
 - [ ] **P0** 冻结浏览器 cookie/CSRF/CORS/CSP/Trusted Types 和 auth origin 基线；明确 non-extractable key 不能完全抵御同源 XSS。
 - [ ] **P0** 冻结 tenant、audience、resource、action、auth level 和 policy version 的命名规则。
@@ -45,18 +66,20 @@
 ## P0：设计产物
 
 - [ ] **P0** 生成一份版本化安全参数表，作为文档、配置 schema、OpenAPI 和 SDK 的唯一参数来源。
-- [ ] **P0** 绘制 login + seed response、request proof、user-POTP step-up、credential/context rotation、recovery 的状态机和时序图。
-- [ ] **P0** 定义 `Subject`、`IdentityBinding`、`Credential`、`ClientCertificate`、`Session`、`DynamicTokenContext`、`UserPotpFactor`、`Challenge` 的 schema 和索引。
+- [ ] **P0** 绘制 login + seed response、request proof、session/credential/context rotation 和 revoke 的状态机与时序图。
+- [ ] **P0** 定义 `Subject`、`IdentityBinding`、`Credential`、`Session`、`DynamicTokenContext`、`Challenge` 的 schema 和索引。
 - [ ] **P0** 定义 Redis/KV key 命名、TTL、Lua/事务/CAS 边界、session namespace、批量撤销和故障恢复语义。
 - [ ] **P0** 定义 KMS key hierarchy、AES-GCM/encryption-context envelope、AAD、权限、key version、rotation、backup 和 disaster recovery。
-- [ ] **P0** 定义 CAM trust bundle/CRL/OCSP feed 的版本、签名、热更新、旧新链 overlap 和最大陈旧时间。
 - [ ] **P0** 将状态码表转为 code registry，冻结 code 不复用和 route profile 错误映射。
-- [ ] **P0** 生成 RFC 9421、RFC 9530、OCRA/POTP 和 user-POTP 的跨语言正负 test vectors。
+- [ ] **P0** 生成 OpenAPI、JSON schema 和协议 conformance runner，并由 CI 校验其与版本化安全参数、状态码和 test vectors 一致。
+- [ ] **P0** 生成 RFC 9421、RFC 9530 和 OCRA/POTP 的跨语言正负 test vectors。
 
 ## P1：认证服务 MVP
 
-- [ ] **P1** 搭建 discovery、primary identity、credential、session、challenge、POTP、user-POTP、policy、audit 模块边界。
-- [ ] **P1** 实现配置 schema 和启动校验：issuer、TLS、route profiles、P-256、OCRA、KMS、Redis、CAM、IdentityProvider。
+> 核心 MVP 只包含跑通高保证请求认证闭环所需能力。可选能力只有在 Gate A 明确为首批使用方的硬需求时，才提升为 P1。
+
+- [ ] **P1** 搭建 discovery、primary identity、credential、session、challenge、POTP、policy、audit 模块边界。
+- [ ] **P1** 实现配置 schema 和启动校验：issuer、TLS、route profiles、P-256、OCRA、KMS、Redis、IdentityProvider。
 - [ ] **P1** 实现 discovery 和 capability negotiation，禁止通过 discovery 降级算法、HTTPS 或 route policy。
 - [ ] **P1** 实现 `IdentityProvider` SPI、一个测试适配器和统一防枚举错误；LDAP/OIDC 正式适配器可按优先级后续交付。
 - [ ] **P1** 实现 initial enrollment transaction、P-256 application credential proof-of-possession、状态机、查询、rotation 和 revoke。
@@ -69,38 +92,36 @@
 - [ ] **P1** 实现统一错误 envelope、`request_id`、`WWW-Authenticate`、`Retry-After` 和响应/日志脱敏。
 - [ ] **P1** 实现最小 authentication decision：valid、deny、step-up、auth policy version 和最小 claims。
 
-## P1：User-POTP
+## P1：参考 Gateway 和 SDK
 
-- [ ] **P1** 实现独立 `UserPotpFactor` enrollment、KMS envelope 和 generation，不与 POTP context 共用任何 secret/state。
-- [ ] **P1** 实现 `SCO-USER-OCRA/1` challenge/response、原子消费、失败计数、锁定和恢复码单次消费。
-- [ ] **P1** 实现动作绑定的一次性 step-up token，并验证 session、subject、purpose、resource、action 和 expiry。
-- [ ] **P1** 实现 factor rotation、revoke、recovery 和管理员审计；完成长字符串输入/认证器 UX 评审。
-
-## P1：CAM、Gateway 和 SDK
-
-- [ ] **P1** 实现 SCO RA 到 CAM 的 issue/renew/revoke/status/trust-bundle/revocation feed 契约和 idempotency。
-- [ ] **P1** 实现 native/service P-256 CSR、本地私钥、CAM 短期证书、SAN/EKU/有效期和 activation proof。
-- [ ] **P1** 实现 Nginx/APISIX 的 CAM trust bundle 预检、revocation cache、版本化热更新和 fail-closed。
-- [ ] **P1** 实现 Gateway route profile、rewrite 前请求捕获、body digest、内部 mTLS/signed envelope 和身份头清理。
-- [ ] **P1** 实现 Go SDK 的 `KeyStore`、`CertificateProvider`、`DynamicTokenProvider`、`UserPotpProvider`、`IdentityProvider`、`SessionStore`、`Transport`、`Clock`。
+- [ ] **P1** 为选定的首发 Gateway 实现 route profile、rewrite 前请求捕获、body digest、内部 mTLS/signed envelope 和身份头清理。
+- [ ] **P1** 实现最小 Go SDK 的 `KeyStore`、`DynamicTokenProvider`、primary identity callback、`SessionStore`、`Transport`、`Clock`；不为尚未进入 MVP 的可选能力预建空接口。
 - [ ] **P1** 实现 Go SDK 的 login/seed import、challenge/OCRA、RFC 9421 P-256、refresh/logout/rotation 高层流程。
 - [ ] **P1** 实现 TypeScript/WebCrypto SDK 的 non-extractable P-256/HMAC key、HttpOnly cookie 协作和 CSP/CSRF 示例。
 - [ ] **P1** 实现幂等重试、server time 校准、未知提交结果、rotation `recommended/required` 和随机抖动。
-- [ ] **P1** 生成 OpenAPI、JSON schema、code registry 和 SDK compatibility matrix。
+- [ ] **P1** 生成 SDK compatibility matrix，并验证已发布 SDK 与当前协议版本的兼容范围。
 
 ## P1：测试与安全验证
 
 - [ ] **P1** 验证 OCRA/P-256/Content-Digest 跨语言向量，包括 `t=0`、Q padding、P1363/DER 拒绝和 Structured Field 编码。
-- [ ] **P1** 测试 challenge/POTP/user-POTP 并发消费、replay、expiry、context/factor revoke 和多实例竞态。
+- [ ] **P1** 测试 challenge/POTP 并发消费、replay、expiry、context revoke 和多实例竞态。
 - [ ] **P1** 测试 method/path/query/body、重复 header、代理 rewrite、chunked body、压缩和 Unicode/编码边界。
 - [ ] **P1** 测试 session fixation、cookie/CSRF、idle/absolute expiry、refresh reuse、批量 logout 和撤销传播。
 - [ ] **P1** 测试浏览器 XSS 场景对 non-extractable key 的调用边界、CSP/Trusted Types 和 auth origin 隔离。
-- [ ] **P1** 测试 mTLS 错误 CA、SAN/EKU、过期/revoke 证书、TLS termination 和 gateway envelope 伪造。
-- [ ] **P1** 注入 Redis/KMS/CAM/IdentityProvider/policy/clock/audit 故障，确认受保护路由 fail-closed。
+- [ ] **P1** 测试 TLS termination、内部 gateway envelope 伪造和客户端身份头注入。
+- [ ] **P1** 注入 Redis/KMS/IdentityProvider/policy/clock/audit 故障，确认受保护路由 fail-closed。
 - [ ] **P1** 完成 dependency scan、SBOM、secret scan、static analysis、fuzz、log redaction 和外部 penetration test。
 
 ## P2：增强能力
 
+- [ ] **P2** 冻结 `SCO-USER-OCRA/1`：独立 suite、Q 字段、challenge TTL、factor 状态、失败锁定、recovery code 和 step-up token 语义；生成跨语言正负 test vectors。
+- [ ] **P2** 定义 `UserPotpFactor` schema，实现独立 enrollment、KMS envelope、generation、challenge/response、原子消费、失败锁定和恢复码单次消费。
+- [ ] **P2** 实现动作绑定的一次性 step-up token、factor rotation/revoke/recovery 和管理员审计；完成认证器形态、长字符串 UX 和无障碍评审。
+- [ ] **P2** 冻结 CAM certificate profile：P-256、SAN namespace、EKU/KeyUsage、有效期、mTLS 终止、revocation freshness 和轮换责任。
+- [ ] **P2** 实现 SCO RA 到 CAM 的 issue/renew/revoke/status/trust-bundle/revocation feed 契约、idempotency 和 fake adapter。
+- [ ] **P2** 实现 native/service P-256 CSR、本地私钥、CAM 短期证书、activation proof，以及 trust/revocation feed 热更新和 fail-closed。
+- [ ] **P2** 测试 mTLS 错误 CA、SAN/EKU、过期/revoke 证书、TLS termination、CAM 故障和 gateway envelope 伪造。
+- [ ] **P2** 为第二个 Gateway 实现同等能力，并通过与首发 Gateway 相同的 conformance suite。
 - [ ] **P2** challenge 预取/批量化和受控 `signed-only` 性能 profile，不改变一次性消费语义。
 - [ ] **P2** 正式 LDAP/AD、OIDC provider 适配器和外部授权/PDP 集成。
 - [ ] **P2** WebAuthn/passkey、hardware attestation 和 device posture，提升浏览器 XSS 下的保证等级。
@@ -112,11 +133,11 @@
 
 - [ ] 所有 P0 决策、OpenAPI、schema、配置、test vectors 和状态码使用同一版本化参数。
 - [ ] `public-static` 不要求认证；`request-protected` 必须同时通过 session、P-256、OCRA/POTP 和 policy，未授权降级不可用。
-- [ ] seed、user factor seed、P-256/mTLS private key、session/refresh token、POTP 和 challenge 明文不出现在日志、URL、错误详情或下游头。
+- [ ] seed、P-256 private key、session/refresh token、POTP 和 challenge 明文不出现在日志、URL、错误详情或下游头；启用 User-POTP/mTLS 时同样保护 factor seed 和 mTLS private key。
 - [ ] 任意 challenge 在并发环境最多成功一次；replay 有稳定业务码和审计事件。
-- [ ] credential、mTLS certificate、POTP context、user factor、session 均可独立 revoke/rotate/recover。
-- [ ] Redis/KMS/CAM/IdentityProvider/policy 不可用时，受保护路由不会 fail-open。
-- [ ] Go SDK、TypeScript/WebCrypto SDK、Nginx/APISIX 至少各一个实现通过同一协议向量。
+- [ ] credential、POTP context 和 session 均可独立 revoke/rotate/recover；启用 mTLS/User-POTP 时，对应 certificate/factor 同样满足要求。
+- [ ] Redis/KMS/IdentityProvider/policy 不可用时，受保护路由不会 fail-open；启用 CAM 时其故障同样不能转换为 allow。
+- [ ] Go SDK、TypeScript/WebCrypto SDK 和一个首发参考 Gateway 通过同一协议向量及 conformance suite。
 - [ ] 完成浏览器 XSS/CSRF 评审、外部安全评审、渗透测试、运行手册和事件响应演练。
 
 ## 仍需产品/部署确认
@@ -125,4 +146,6 @@
 - [ ] 生产 Gateway 是否允许进入 seed 信任边界；若不允许，落实 TLS passthrough 到 SCO（HPKE 作为后续 profile，不在 v1 临时启用）。
 - [ ] user-POTP 由专用认证器、同一 SDK 还是独立设备生成；长字符串是否需要人工 copy/paste 和无障碍支持。
 - [ ] MVP 优先实现哪个正式身份源适配器：LDAP/AD、OIDC 还是仅提供 SPI 和测试 adapter。
+- [ ] 首发参考 Gateway 选择 Nginx 还是 APISIX；另一个实现保持 P2，不能阻塞核心 MVP。
+- [ ] 首批部署是否必须启用 CAM/mTLS；若不是，核心 MVP 只冻结 capability/profile 边界，不实现完整证书生命周期。
 - [x] native/service v1 统一采用两个显式绑定的 credential；同 SPKI 复用不在首版范围。

@@ -15,6 +15,7 @@ SCO Zero-Trust Auth：面向 API、客户端 SDK 和网关的 P-256 应用签名
 - [POTP 动态令牌设计](docs/06-potp-dynamic-token-profile.md)
 - [传输模式、客户端证书与代理边界](docs/07-transport-certificate-proxy.md)
 - [CAM 与网关认证流水线](docs/08-cam-gateway-auth-pipeline.md)
+- [框架化评估与实施建议](docs/09-framework-assessment.md)
 - [实施 TODO](TODO.md)
 
 根目录的 [原始架构草案](sco架构.md) 保留作为需求来源；机器可读的版本化参数表/OpenAPI/schema/test vectors 发布后优先级最高，在此之前以 [架构评审与设计决策](docs/00-architecture-review.md) 的本轮基线为准，`TODO.md` 只记录交付状态。
