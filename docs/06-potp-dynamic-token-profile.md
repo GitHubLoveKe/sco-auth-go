@@ -10,11 +10,13 @@ SCO 同时定义一个独立的用户因子 profile `SCO-USER-OCRA/1`。两个 p
 | --- | --- | --- | --- |
 | P-256 application credential | 客户端 + SCO 公钥记录 | 对具体 HTTP 请求做非对称签名 | 独立轮换、撤销 |
 | CAM mTLS credential | native/service 客户端 + CAM/Gateway | 连接层 client authentication | CAM 管理、独立轮换 |
+| Application-channel credential | 浏览器 + SCO/CAM | `SCO-BROWSER-AC/1` 内层握手 certificate PoP | 独立轮换、撤销 |
+| Channel ephemeral key/record key | 浏览器 + channel terminator | 每个应用通道的前向保密和 AEAD | channel lifetime、re-handshake、关闭 |
 | POTP seed | 客户端安全存储 + SCO/KMS | 生成设备请求级 OCRA response | 每个 session context |
 | User-POTP factor | 用户认证器 + SCO/KMS | 登录增强、step-up、恢复 | 独立轮换、撤销 |
 | Session | 客户端 cookie/token + SCO | 会话生命周期和策略上下文 | idle/absolute/撤销 |
 
-OCRA response 是共享密钥 MAC，不是公钥数字签名。受保护请求默认必须同时通过 OCRA/POTP 和 P-256 HTTP Message Signature。
+OCRA response 是共享密钥 MAC，不是公钥数字签名。受保护请求默认必须同时通过 OCRA/POTP 和 P-256 HTTP Message Signature。application-channel certificate 的 transcript signature 和 record AEAD 是另一层，只能叠加，不能把证书或 channel key 当作 POTP seed。
 
 ## 2. RFC 6287 的使用边界
 
@@ -109,7 +111,8 @@ Q 不是请求头，也不是客户端可自报的字段；双方从同一组已
 
 ### 3.3 Challenge 记录
 
-服务端为每次需要 request proof 的请求创建一次性 challenge。持久记录或 KV 记录至少包含：
+服务端为每次需要 request proof 的请求创建一次性 challenge。`channel-establish`
+使用独立 schema 和同一类短期原子 store，但不是 OCRA request proof；POTP 记录至少包含：
 
 ```text
 challenge_id
@@ -137,7 +140,7 @@ expires_at
 status = issued | consumed | expired | revoked
 ```
 
-客户端收到 `challenge_id` 和 `challenge_value` 后计算 POTP，并把 challenge ID/value、time step、`potp_context_id`、profile 和 policy version 纳入 RFC 9421 签名。服务器验证完成后，必须把 challenge 从 `issued` 原子改为 `consumed`；并发请求最多一个成功。POTP 的 30 秒时间步只提供时间上下文，不能替代这个状态转换。
+客户端对 `purpose=request` 的 challenge 计算 POTP，并把 challenge ID/value、time step、`potp_context_id`、profile 和 policy version 纳入 RFC 9421 签名。该 request proof 验证完成后，服务端必须把 request challenge 从 `issued` 原子改为 `consumed`；并发请求最多一个成功。`channel-establish` challenge 绑定 application-channel credential、endpoint、audience 和 channel policy，并进入 `SCO-BROWSER-AC/1` transcript；它只有在另一个明确 profile 要求时才进入 OCRA/RFC 9421，并由 channel profile 在 ClientFinished 后与 channel state 原子创建/消费，不得被当作普通 request challenge。POTP 的 30 秒时间步只提供时间上下文，不能替代任一原子状态转换。
 
 ### 3.4 请求头和签名
 
@@ -229,6 +232,13 @@ SHA-256(public_key_hash || public_salt)
 
 v1 把受控 TLS termination Gateway 纳入 seed 信任边界，并要求禁用响应缓存/日志、使用内部 mTLS。部署不允许 Gateway 接触 seed 时，该响应必须 TLS passthrough/直达 SCO。HPKE 留作后续 profile，必须先登记独立 recipient key、suite、envelope 和 rotation；application signing 私钥不能兼作加密私钥。
 
+启用 `SCO-BROWSER-AC/1` 时，POTP seed 仍属于现有 session context；channel
+certificate、ephemeral ECDH key 和 record key 是独立材料。若 Gateway 只转发 channel
+密文，SCO/channel terminator 必须在解密后的 inner request 上重新计算 RFC 9530
+`Content-Digest`、RFC 9421 covered components 和 OCRA Q；outer WebSocket frame
+hash 不能替代 inner digest。channel transcript/sequence 由 AEAD state 绑定，不能
+修改既有 seed 或将 channel certificate 当作 OCRA key。
+
 ### 4.3 Session 命名空间和拆分存储
 
 v1 的**逻辑粒度**是每个 session 一个 context；物理存储可以先按 session 命名空间实现：
@@ -315,10 +325,11 @@ expires_at
 
 ## 7. 路由、失败和安全不变量
 
-- `public-static` 资源不创建 session，不接受或反射认证头，响应可安全缓存。
+- `public-static` 资源（含 `.wasm`）不创建 session，不接受或反射认证头，响应可安全缓存；普通 Web 中的 WASM 只继承静态 origin 的代码分发信任，只有独立认证分发的打包 artifact 才能承载独立初始 trust anchor。
 - `/api/**`、`/auth/**`、`/iam/**` 的受保护路由默认 fail-closed；profile 变更只能由服务端版本化 policy 发布。
 - Redis/KV、KMS、credential store、IdP、policy store 或 gateway attestation 无法可靠验证时，不得把失败转换为 allow。
 - challenge 只能在 purpose、tenant、audience、session、kid、context、time step 和 HTTP 摘要完全匹配时消费一次。
+- `channel-establish` challenge 还必须绑定 application-channel credential、endpoint、channel profile 和 lifetime，并被后续 transcript 覆盖；它不预先绑定尚未生成的 transcript。channel certificate/record/trust/revocation 任一项无法确认时，不能回退到普通 WebSocket 或 session-only。
 - token、seed、private key、challenge 明文和完整签名不得进入 URL、日志、错误详情、指标 label 或下游身份头。
 - 认证 context 不等于授权结论；resource/action/role 由外部授权层处理。
 
@@ -329,7 +340,8 @@ expires_at
 - challenge 并发消费、session fixation、refresh reuse、context rotation、撤销传播和故障 fail-closed 测试。
 - 浏览器 WebCrypto non-extractable key、cookie/CSRF、CSP/Trusted Types 和 XSS 风险验证。
 - CAM trust bundle、SAN/EKU、证书过期/撤销、TLS 终止和可信 gateway envelope 测试。
+- `SCO-BROWSER-AC/1` 的 CSR/证书链、server/client transcript PoP、HKDF/AES-GCM record、sequence replay、re-handshake、WASM/WebCrypto bridge 和 opaque Gateway forward 测试。
 
 ## 9. 评审结论
 
-当前方案适合进入原型和协议冻结，但前提是把 OCRA profile、路由策略、seed-confirm 和 session/context 存储从“实现建议”提升为版本化契约。首版不应同时追求浏览器 mTLS、Ed25519、TOTP、HPKE、多种 seed 派生和无状态缓存；先交付 initial enrollment、P-256 + OCRA、同源 session cookie、CAM 管理的 native mTLS、可插拔身份源和网关可信边界，能显著降低实现分歧和安全误配。
+当前方案适合进入原型和协议冻结，但前提是把 OCRA profile、路由策略、seed-confirm、session/context 存储和可选 `SCO-BROWSER-AC/1` 的 handshake/record 从“实现建议”提升为版本化契约。浏览器 application channel 不应被描述为原生 mTLS，也不能与 native mTLS、HPKE 或 application signing key 混用；先完成独立向量、WASM/WebCrypto 边界和 Gateway opaque-forward 验证，再决定是否进入生产 profile。

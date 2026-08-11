@@ -62,12 +62,12 @@ X-Request-Id: <caller-request-id>
 
 ## 2. Route profile 与公共接口
 
-静态前端资源（例如 `js`、`css`、`png`、字体）使用 `public-static`，不要求 session、签名或 POTP，并可以按缓存策略公开缓存。受保护的 `/api/**`、`/auth/**`、`/iam/**` 默认使用 `request-protected`；challenge 发放、initial enrollment、登录、新 session seed 下发和恢复使用专门 bootstrap profile。低风险 `signed-only` 只能由服务端 policy 显式配置，客户端不能通过缺少 POTP 头部自行降级。
+静态前端资源（例如 `js`、`css`、`wasm`、`png`、字体）使用 `public-static`，不要求 session、签名或 POTP，并可以按缓存策略公开缓存。受保护的 `/api/**`、`/auth/**`、`/iam/**` 默认使用 `request-protected`；challenge 发放、initial enrollment、登录、新 session seed 下发、channel establish 和恢复使用专门 bootstrap profile。低风险 `signed-only` 只能由服务端 policy 显式配置，客户端不能通过缺少 POTP 头部自行降级。
 
 | 方法 | 路径 | 作用 | 认证 |
 | --- | --- | --- | --- |
 | GET | `/.well-known/sco` | 获取版本、算法、传输和 endpoint 能力 | 无，但必须通过可信 TLS issuer |
-| POST | `/v1/auth/challenges` | 创建 login/request/POTP/step-up/rotation/seed-confirm challenge | 匿名 bootstrap 或 session + `challenge-issue` |
+| POST | `/v1/auth/challenges` | 创建 login/request/POTP/step-up/rotation/seed-confirm/channel-establish challenge | 按 purpose 使用匿名 bootstrap、`challenge-issue` 或 `channel-bootstrap` |
 | POST | `/v1/auth/enrollment-transactions` | 以 primary identity/invite/admin approval 创建首次 credential enrollment transaction | `initial-enrollment` |
 | POST | `/v1/auth/enrollment-transactions/{id}/confirm` | 用新 P-256 key PoP 激活首个 application credential | enrollment transaction + new key proof |
 | POST | `/v1/auth/login` | 使用 primary identity、P-256 proof 登录并创建 session/context | `login-bootstrap` |
@@ -75,9 +75,11 @@ X-Request-Id: <caller-request-id>
 | GET | `/v1/auth/sessions/current` | 查询当前 session 的非敏感状态 | session + P-256 signature + POTP proof |
 | POST | `/v1/auth/logout` | 注销当前或指定允许范围的 session | 当前 session；幂等 |
 | POST | `/v1/auth/credentials/enroll` | 创建 pending application credential；mTLS profile 可同时申请 CAM 证书 | 强认证/管理员策略 |
-| POST | `/v1/auth/credentials/{kid}/confirm` | 完成新 key 的 proof-of-possession | 新 key proof + 原 credential/step-up |
-| POST | `/v1/auth/credentials/{kid}/rotate` | 发起或确认 key 轮换 | 原 key + 新 key |
-| POST | `/v1/auth/credentials/{kid}/revoke` | 撤销 credential | 当前强认证/管理员 |
+| GET | `/v1/auth/credentials/{credential_id}` | 查询 credential 的非敏感 profile/status | 当前强认证/管理员策略 |
+| POST | `/v1/auth/credentials/{credential_id}/confirm` | 完成新 key/certificate activation PoP | 新 key proof + 原 credential/step-up |
+| POST | `/v1/auth/credentials/{credential_id}/rotate` | 发起或确认 key/certificate 轮换 | 原 credential + 新 key/CSR |
+| POST | `/v1/auth/credentials/{credential_id}/revoke` | 撤销 credential 并按策略关闭关联状态 | 当前强认证/管理员 |
+| GET | `/v1/auth/channels`（WebSocket Upgrade） | 建立/承载 `SCO-BROWSER-AC/1` channel | `channel-bootstrap`：`wss` + active session + Origin + channel challenge；证书 PoP 在握手中完成 |
 | POST | `/v1/auth/user-potp/enroll` | 创建独立 `UserPotpFactor` 和一次性 enrollment secret | 强认证 |
 | POST | `/v1/auth/step-up/verify` | 验证独立 user-POTP 并签发动作级 step-up token | session + user challenge |
 | POST | `/v1/auth/potp/confirm` | 用 pending seed + P-256 proof 激活 login/rotation context；不返回 seed | session + `seed-confirm` challenge |
@@ -97,7 +99,22 @@ X-Request-Id: <caller-request-id>
 
 请求必须声明 purpose 和目标上下文。`request` purpose 至少包含 method、authority、path、RFC 9421 `@query` component、`potp_context_id` 和 RFC 9530 `Content-Digest`；服务端不能让客户端先拿到一个“对所有请求通用”的 challenge。
 
+对于普通 HTTP route，上述字段由 outer `/v1/auth/challenges` 请求提交。对于
+`browser-channel-request-protected`，建立 channel 后必须改用加密的
+`RequestChallengeRequest/Response` control record；outer Gateway 只看到 channel
+frame，不得到 inner method/path/query/content digest。terminator 从可信 channel
+state 派生 session/credential/audience 后调用同一个 challenge service。
+
 `purpose=login|initial-enrollment` 不要求 session，但必须泛化响应并限流。`purpose=request|step-up|key-rotation|seed-confirm` 使用 `challenge-issue`：要求有效 session，浏览器再校验 CSRF token 和 Origin；它不要求尚未签发的目标 challenge/POTP。服务端根据 route 决定 profile、audience 和 auth policy version。
+
+`purpose=channel-establish` 使用独立 `channel-bootstrap`，并绑定
+`application_channel_credential_id`、channel profile、server-selected target
+authentication profile、WebSocket endpoint、audience
+和 channel lifetime。签发记录不预先声称绑定尚未生成的 transcript；实际 transcript
+必须纳入 challenge ID/value、issued/expires 和服务端按固定 schema 计算的
+`channel_challenge_context_hash`。challenge value 只用于一次握手，在 Finished 和
+ClientFinished 通过后与 channel state 原子创建/消费；不能作为长期 channel ticket
+或 bearer token，也不能在 inner request 验证时再次消费。
 
 响应包含：
 
@@ -123,6 +140,34 @@ X-Request-Id: <caller-request-id>
 }
 ```
 
+`purpose=channel-establish` 使用独立响应，返回 context hash 的全部公开输入：
+
+```json
+{
+  "request_id": "req_01...",
+  "challenge_id": "ch_01...",
+  "challenge": "base64url...",
+  "purpose": "channel-establish",
+  "tenant_id": "tenant_a",
+  "session_binding_id": "sbind_01...",
+  "application_channel_credential_id": "acred_123",
+  "outer_origin": "https://app.example.com",
+  "outer_authority": "auth.example.com",
+  "channel_endpoint": "/v1/auth/channels",
+  "audience": "orders-api",
+  "channel_profile": "SCO-BROWSER-AC/1",
+  "authentication_profile": "browser-channel-request-protected",
+  "auth_policy_version": "auth-policy-42",
+  "max_channel_lifetime": 600,
+  "issued_at": "2026-08-07T12:00:00Z",
+  "expires_at": "2026-08-07T12:00:45Z",
+  "channel_challenge_context_hash": "sha-256=:...:"
+}
+```
+
+客户端必须用固定 encoder 重算 context hash，并要求 ClientHello 的对应字段与该响应
+逐字节一致；服务端仍以不可变 challenge record 为真相源，不能信任客户端重算结果。
+
 挑战接口应按 purpose、subject、IP 和 audience 限流。对匿名 login challenge 不返回账号存在性信息。
 
 ### 3.2 Initial Credential Enrollment
@@ -130,6 +175,20 @@ X-Request-Id: <caller-request-id>
 `POST /v1/auth/enrollment-transactions` 先验证 primary identity，并按策略要求 invite code、管理员批准或 recovery/user-POTP；返回短 TTL 的 `enrollment_transaction_id` 和新 key challenge。`POST .../{id}/confirm` 提交 P-256 public JWK/SPKI thumbprint 和新私钥 PoP。服务端信任来自 enrollment transaction，而不是新 key 的自签名；transaction 成功后原子消费。
 
 native/service 的 mTLS CSR 是该 transaction 的可选第二 credential，CAM 签发后与独立 application signing credential 绑定。所有重试必须使用同一 `Idempotency-Key + public-key/CSR thumbprint`。
+
+启用浏览器应用通道时，`credential_profile=browser-application-channel-v1`
+是 login、active session 和必要 seed-confirm 后的独立强认证 credential transaction，
+不与首次 application-signing enrollment 形成循环。浏览器生成不可导出的 channel
+key，并由 WASM 组装 CSR、由 WebCrypto 完成签名；SCO/CAM 必须使用独立
+intermediate/EKU/SAN policy。
+返回的 certificate chain 只用于 `SCO-BROWSER-AC/1` 内层握手，不能成为 native
+TLS client certificate，也不能写入 `transport.mtls_verified`。
+
+credential API 使用服务端分配的通用 `credential_id`；只有 application-signing
+credential 另有 RFC 9421 `kid`。请求和服务端记录都带不可变
+`credential_type=application-signing|native-mtls|browser-application-channel` 和
+`credential_profile`，confirm/rotate/revoke 按类型执行不同 PoP/CSR/级联规则，
+不能用 application `kid` 查找或操作 application-channel certificate。
 
 ### 3.3 `POST /v1/auth/login`
 
@@ -155,11 +214,13 @@ refresh 要求当前 session 未过 absolute expiry，且使用 active P-256 app
 
 ### 3.6 `POST /internal/v1/auth/verify`
 
-这是网关与 SCO 之间的最小验证契约。内部请求由网关生成，至少包含：
+这是 Gateway/channel terminator 与 SCO 之间的最小验证契约。普通 HTTP 请求由
+Gateway 生成，至少包含：
 
 ```json
 {
   "request_id": "req_01...",
+  "source": "gateway",
   "route": {
     "authentication_profile": "request-protected",
     "auth_policy_version": "auth-policy-42",
@@ -197,12 +258,110 @@ refresh 要求当前 session 未过 absolute expiry，且使用 active P-256 app
     "client_certificate_thumbprint": null,
     "client_certificate_spki_thumbprint": null,
     "client_certificate_serial": null,
-    "trust_bundle_version": "tb-client-42",
-    "revocation_version": "rv-client-99"
+    "trust_bundle_version": null,
+    "revocation_version": null
   },
   "gateway_attestation": {
     "gateway_id": "gw_01",
     "original_request_hash": "sha-256=:...:",
+    "signature": "..."
+  }
+}
+```
+
+`browser-channel-request-protected` 使用独立的 terminator schema。`http_request` 和
+`forwarded_auth` 是解密后的 inner request；outer Gateway 不能提交
+`application_channel.verified=true`：
+
+```json
+{
+  "request_id": "req_01...",
+  "source": "channel-terminator",
+  "route": {
+    "authentication_profile": "browser-channel-request-protected",
+    "auth_policy_version": "auth-policy-42",
+    "audience": "orders-api"
+  },
+  "http_request": {
+    "source": "inner-channel-record",
+    "method": "POST",
+    "scheme": "https",
+    "authority": "api.example.com",
+    "path": "/v1/orders",
+    "query_component": "?status=open",
+    "content_digest": "sha-256=:...:",
+    "content_type": "application/json",
+    "content_encoding": "identity"
+  },
+  "forwarded_auth": {
+    "session_credential_source": "channel-state",
+    "session_token": null,
+    "signature_input": "...",
+    "signature": "...",
+    "key_id": "kid_123",
+    "potp_context_id": "ptc_123",
+    "potp_generation": 3,
+    "seed_version": 3,
+    "potp": "...",
+    "challenge_id": "...",
+    "challenge": "...",
+    "time_step": 58765440
+  },
+  "transport": {
+    "tls": true,
+    "mtls_verified": false,
+    "client_certificate_thumbprint": null,
+    "client_certificate_spki_thumbprint": null,
+    "client_certificate_serial": null,
+    "trust_bundle_version": null,
+    "revocation_version": null
+  },
+  "application_channel": {
+    "verified": true,
+    "profile": "SCO-BROWSER-AC/1",
+    "channel_id": "chann_01...",
+    "transcript_hash": "sha-256=:...:",
+    "record_epoch": 0,
+    "record_sequence": 17,
+    "application_channel_credential_id": "acred_123",
+    "client_certificate_thumbprint": "sha256:...",
+    "server_certificate_thumbprint": "sha256:...",
+    "client_trust_bundle_version": "tb-app-client-42",
+    "client_revocation_version": "rv-app-client-99",
+    "server_trust_bundle_version": "tb-app-server-18",
+    "server_revocation_version": "rv-app-server-31",
+    "inner_request_encoding": "sco-browser-ac-inner-v1",
+    "inner_request": "base64url-exact-inner-request-bytes"
+  },
+  "outer_gateway_attestation": {
+    "gateway_id": "gw_01",
+    "gateway_key_id": "gw-key-07",
+    "outer_origin": "https://app.example.com",
+    "outer_authority": "auth.example.com",
+    "channel_endpoint": "/v1/auth/channels",
+    "audience": "orders-api",
+    "authentication_profile": "browser-channel-request-protected",
+    "auth_policy_version": "auth-policy-42",
+    "websocket_connection_id": "wsc_01...",
+    "frame_direction": "client-to-server",
+    "frame_sequence_hash": "sha-256=:...:",
+    "outer_frame_hash": "sha-256=:...:",
+    "gateway_can_decrypt": false,
+    "issued_at": "2026-08-07T12:00:00Z",
+    "expires_at": "2026-08-07T12:00:05Z",
+    "signature": "..."
+  },
+  "terminator_attestation": {
+    "terminator_id": "term_01",
+    "terminator_key_id": "term-key-03",
+    "outer_gateway_attestation_hash": "sha-256=:...:",
+    "channel_id": "chann_01...",
+    "transcript_hash": "sha-256=:...:",
+    "record_epoch": 0,
+    "record_sequence": 17,
+    "inner_request_hash": "sha-256=:...:",
+    "issued_at": "2026-08-07T12:00:00Z",
+    "expires_at": "2026-08-07T12:00:05Z",
     "signature": "..."
   }
 }
@@ -224,6 +383,14 @@ refresh 要求当前 session 未过 absolute expiry，且使用 active P-256 app
 ```
 
 `resource/action` 可以由网关同时传给外部授权层，但 SCO 不据此维护业务权限。Gateway 必须同时使用内部 mTLS 和 signed `gateway_attestation` 绑定 rewrite 前请求；v1 不省略 envelope signature，也不只传“客户端已验签”布尔值。SCO 根据服务端 session 派生 credential/context/version，重建 RFC 9421 signature base 并执行最终验签。`claims` 只包含最小认证上下文，不返回业务角色作为授权结论。内部接口不能暴露为普通公网 endpoint。
+
+对于 `browser-channel-request-protected`，Gateway 可以只提交 outer WebSocket
+attestation 和 opaque frame hash；受信 channel terminator 先解密并验证 inner
+request，再把 `application_channel` context、inner RFC 9421 fields 和 inner
+`Content-Digest` 放入内部 envelope。outer frame digest 不能替代 inner body digest，
+application-channel context 也不能替代 native TLS context。SCO 必须同时验证 outer
+Gateway attestation 和独立 terminator service identity/signature；只有 terminator
+可以设置 `application_channel.verified=true`。
 
 ### 3.7 `POST /v1/auth/step-up/verify`
 
@@ -252,6 +419,7 @@ step-up token 只能使用一次，必须与当前 `sid`、subject、资源、�
 - 子请求需要把 rewrite 前 RFC 9421 method/authority/path/query component、route profile/audience/policy version 和实际 RFC 9530 content digest 传给 SCO。
 - `auth_request` 默认不转发完整 content；边缘必须严格解析唯一 `sha-256` `Content-Digest`，对 transfer framing 去除后、Content-Encoding 解码前的 message content bytes 验证，并签名 `Content-Type`/`Content-Encoding`。无法验证则拒绝。
 - Gateway 只做请求捕获和 TLS/mTLS 预检；SCO 使用完整 forwarded signature fields 做最终 P-256/OCRA 验证。
+- `browser-channel-request-protected` 不走“Gateway 已捕获 inner body”的普通 `auth_request` 路径；Gateway 只转发 opaque frame，channel terminator 解密后以 terminator attestation 调 `/internal/v1/auth/verify`。
 - SCO 返回 `2xx` 才表示认证通过；`401` 透传 `WWW-Authenticate`，`403` 仅表示认证策略/step-up 拒绝。业务授权由后续网关/业务授权层单独决定；其他认证错误按 fail-closed 处理。
 - 成功响应头只允许白名单字段复制到下游，且先清理客户端同名头。
 
@@ -259,6 +427,7 @@ step-up token 只能使用一次，必须与当前 `sid`、subject、资源、�
 
 - 插件读取路由声明的 audience/resource/action，不从客户端 header 取得授权目标。
 - 插件调用 `/internal/v1/auth/verify`，通过内部 mTLS + signed envelope 传递真实请求 components、完整客户端 signature fields 和可信 mTLS 信息。
+- application-channel route 的插件只传 outer WebSocket/frame attestation；不能伪造 inner components 或设置 `application_channel.verified`，该字段由受信 terminator 产生。
 - 不缓存一次性 challenge 的消费结果；如缓存 session 基础状态，必须设置短 TTL、撤销传播上限和高风险路由例外。
 - 插件超时或 SCO 不可用时，受保护路由返回 `503` 或 `401`，不能静默放行。
 
@@ -371,7 +540,7 @@ X-SCO-Request-Id
 
 在未认证 login/initial-enrollment/recovery 流程中，`account_locked`、`user_potp_locked`、账号不存在和 factor 不存在统一对外映射为 `SCO-1400 primary_auth_failed`；细分 code 只允许在已认证控制面或受控审计中返回，避免账号/factor 枚举。
 
-### 5.6 传输、认证策略和限流错误 `SCO-16xx/20xx/30xx`
+### 5.6 传输、认证策略和限流错误 `SCO-16xx/17xx/20xx/30xx`
 
 `SCO-20xx` 只表示 SCO 的认证策略或 step-up 结果；业务资源的 `403` 由网关、业务服务或独立授权层产生，不属于 SCO 核心业务码。
 
@@ -382,6 +551,9 @@ X-SCO-Request-Id
 | `SCO-1602` | 401 | `mtls_untrusted` | client certificate 不受信 | 否 |
 | `SCO-1603` | 401 | `untrusted_proxy_context` | 来源代理、PROXY protocol 或 forwarded metadata 不可信 | 否 |
 | `SCO-1604` | 401 | `gateway_attestation_invalid` | 内部 original request envelope 缺失或验签失败 | 否 |
+| `SCO-1700` | 401 | `channel_required` | 路由要求 `SCO-BROWSER-AC/1` 通道但未建立 | 是，先建立 channel |
+| `SCO-1701` | 400 | `channel_unsupported` | 没有共同的 application-channel profile/transport | 否 |
+| `SCO-1710` | 503 | `channel_trust_stale` | channel trust/revocation bundle 超过 freshness | 是，同步 bundle 后重试 |
 | `SCO-2000` | 403 | `authentication_policy_denied` | 不满足认证策略或设备要求 | 否 |
 | `SCO-2001` | 403 | `step_up_required` | 需要更高认证级别 | 否/进入 step-up |
 | `SCO-2002` | 403 | `tenant_auth_policy_denied` | tenant 认证策略拒绝 | 否 |
@@ -389,7 +561,33 @@ X-SCO-Request-Id
 | `SCO-3001` | 429 | `replay_rate_limited` | 重放/签名失败过多 | 按 Retry-After |
 | `SCO-3002` | 429 | `enrollment_rate_limited` | enrollment/rotation 过频 | 按 Retry-After |
 
-### 5.7 服务和依赖错误 `SCO-50xx`
+### 5.7 WebSocket channel alert `SCO-17xx`
+
+WebSocket Upgrade 成功后不能再返回 HTTP error envelope。以下 code 是 channel
+protocol/audit code，不是 HTTP status：
+
+| code | type | 产生方 | 线路行为 |
+| --- | --- | --- | --- |
+| `SCO-1702` | `channel_handshake_invalid` | server/client | 尚无密钥时 generic close；不回显解析细节 |
+| `SCO-1703` | `channel_server_untrusted` | client-local | 客户端本地拒绝并关闭；服务端不能返回该结果 |
+| `SCO-1704` | `channel_client_untrusted` | server | 客户端尚未认证，线路只 generic close；详细原因仅审计 |
+| `SCO-1705` | `channel_proof_invalid` | server/client | ClientFinished 前只 generic close；不自动重试同一 challenge |
+| `SCO-1706` | `channel_record_invalid` | receiver | AEAD/AAD/framing 不可信，立即 generic close |
+| `SCO-1707` | `channel_replayed` | receiver | 关闭并审计；建立新 channel/request challenge |
+| `SCO-1708` | `channel_expired` | server/client | 加密 alert 后正常关闭，重新建立 channel |
+| `SCO-1709` | `channel_revoked` | server | 加密 alert 后关闭；重新认证/enrollment |
+| `SCO-1710` | `channel_trust_stale` | server/client | 握手前可用 HTTP 503；握手后加密 alert/关闭 |
+
+在 client certificate、client signature 和 ClientFinished 全部通过前，失败统一
+使用 application WebSocket close code `4401` 和泛化 reason；仅有 handshake traffic
+key 不代表对端已认证，不得返回 certificate/account/status 差异。完成双向认证后，
+可以先发送加密 `ChannelAlert`，再按认证/策略失败用 `4401`、内部依赖故障用 `1011`
+关闭；有效 ClientFinished 后的 challenge CAS replay 也可以发送认证 alert。
+AEAD 验证失败时不能信任当前 record，直接关闭而不发送详细 alert。达到 traffic
+threshold 时使用正常的 `RehandshakeRequired` control record 和全新 channel，
+第一版不做 in-place key update 或 sequence reset。
+
+### 5.8 服务和依赖错误 `SCO-50xx`
 
 | 业务码 | HTTP | type | 场景 | retryable |
 | --- | ---: | --- | --- | --- |
@@ -403,6 +601,10 @@ X-SCO-Request-Id
 | `SCO-5007` | 503 | `cam_unavailable` | CAM 证书状态/签发服务不可用 | 是；issue/renew 使用同一 transaction |
 | `SCO-5008` | 503 | `trust_bundle_stale` | Gateway/SCO trust bundle 超过最大陈旧时间 | 否；先同步 bundle |
 | `SCO-5009` | 503 | `revocation_status_unavailable` | 无法确认高风险证书撤销状态 | 否；高风险路由 fail-closed |
+
+`SCO-17xx` 只表示应用层 channel；不能用 `SCO-1601 mtls_required`、
+`SCO-1602 mtls_untrusted` 或 `transport.mtls_verified` 表示它。未知 channel
+状态、解密失败和 trust freshness 失败均按 route policy fail-closed。
 
 ## 6. `WWW-Authenticate` 和重试提示
 

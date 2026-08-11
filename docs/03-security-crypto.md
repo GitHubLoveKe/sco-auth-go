@@ -54,6 +54,9 @@ SCO 的目标不是让请求带一个不可读字符串，而是保证：
 | 密码暴力 | IdentityProvider 负责密码哈希/策略；SCO 做 IP+账号+tenant+credential 限流、渐进延迟、锁定和告警。 |
 | 账号枚举 | login/credential/factor 失败对外泛化；细节只进受控审计。 |
 | mTLS 证书伪造 | CAM 私有 CA/HSM、clientAuth EKU、SAN namespace、短期证书、trust bundle 和撤销 feed；mTLS credential 与 application signing credential 独立绑定。 |
+| 浏览器应用通道伪造 | 独立 application-channel certificate/profile、同一 transcript 的双向 PoP、临时 ECDH、Finished 和服务端 revocation 检查；不映射为 native mTLS。 |
+| WASM/前端供应链替换 | Trusted Web Origin 模式明确把静态 origin 纳入信任边界；防 outer Gateway 替换时必须使用独立打包/扩展/策略 bootstrap 和 pinned manifest key。内容寻址、CSP、SBOM 或混淆本身不能抵抗同源替换。 |
+| 内层密文重放/篡改 | 每通道临时 key、双向独立 AEAD key/IV、channel ID、单调 sequence、AAD、channel expiry/re-handshake 和现有 request challenge。 |
 | 网关身份头伪造 | 清除客户端同名头；内部 mTLS/signed envelope；SCO 根据 credential 真相源最终校验。 |
 | Redis/KMS/IdP 故障 | 受保护路由 fail-closed，明确最大陈旧时间和 503/504 映射。 |
 | 网络重试重复业务 | SDK 区分幂等性；非幂等未知结果不自动重放；业务使用 idempotency key。 |
@@ -72,6 +75,13 @@ SCO 的目标不是让请求带一个不可读字符串，而是保证：
 - 摘要使用 SHA-256 或更强标准摘要；不使用 MD5、SHA-1 或自定义快速 hash。
 
 浏览器 credential 保存的是 non-extractable `CryptoKey` 和公钥 metadata；X.509 mTLS certificate 是另一个 transport profile，不能把“公钥”或“证书 thumbprint”当成私钥证明。non-extractable 不阻止同源 XSS 调用 key；高保证场景使用 WebAuthn/passkey 或独立 auth origin/BFF。
+
+可选 `SCO-BROWSER-AC/1` 的 application-channel certificate 是第三个独立用途域：
+它的 ECDSA key 只签署握手 transcript，不直接执行 ECDH 或 AEAD。每个 channel 另生成
+ephemeral P-256 ECDH key，通过 HKDF-SHA-256 派生方向隔离的 AES-256-GCM record keys。
+证书链、SAN/EKU/KeyUsage、有效期、trust bundle version、revocation freshness、
+session/audience binding 和双方 PoP 必须全部通过；客户端证书本身或客户端 WASM 的
+验证结果不能成为服务端授权依据。
 
 ### 4.2 OCRA/POTP
 
@@ -138,6 +148,7 @@ SDK 默认只暴露 `sign()` 和受控 HMAC/use 操作，不提供无条件的 `
 
 - session token 至少 256 bit 随机；服务端保存带域分离的 SHA-256/HMAC hash。
 - 浏览器默认由同源 Gateway/BFF 设置 `__Host-`、`Secure; HttpOnly; SameSite=Lax/Strict` cookie，auth/API/IAM 不跨 host 发送；跨 origin 业务必须设计显式 token exchange。跨站状态变更使用 CSRF token、Origin/Referer 校验和严格 CORS；cookie 与 bearer 同时出现直接拒绝。
+- `SCO-BROWSER-AC/1` 的 channel certificate key、P-256 application-signing key 和 POTP seed 分别存储；WASM 只接收公钥、非秘密 transcript bytes 和 WebCrypto 操作结果，不接收长期私钥或 seed raw bytes。WebSocket handshake 额外强制 Origin 和一次性 `channel-establish` challenge。
 - native/service bearer 只保存在 Keychain/Keystore/KMS 等安全存储中，且请求仍需按 policy 提供 P-256/POTP proof。
 - idle timeout 不能替代 absolute timeout；refresh token rotation 检测 reuse；撤销状态不能被过期缓存恢复。
 - 服务器用同步墙上时钟处理协议时间和审计，用单调时钟处理本地间隔；challenge 返回 `server_time/time_step` 供 SDK 校准。
@@ -147,6 +158,7 @@ SDK 默认只暴露 `sign()` 和受控 HMAC/use 操作，不提供无条件的 `
 - 生产入口使用 TLS 1.2+、可信服务端证书和安全 cipher policy。
 - CAM 管理 CA/HSM、client certificate profile、issue/renew/revoke 和 trust/revocation feed；SCO 作为 RA，不持有 CA 私钥。
 - certificate 必须限制 `clientAuth`、KeyUsage、SAN namespace、issuer 和有效期；证书指纹只用于绑定/审计。
+- application-channel certificate 必须使用独立 EKU/intermediate 和 `digitalSignature` profile；它在应用层发送，不能填充 native TLS peer metadata。server/client 都要对同一新鲜 transcript 做证书 PoP；record 使用 ephemeral ECDH + HKDF + AES-GCM，禁止静态证书 key 直接加密业务数据。
 - TLS 在网关终止后，只有可信内部 mTLS/signed envelope 可以向 SCO 提供 peer certificate metadata、完整客户端 signature fields 和原始请求摘要；SCO 是最终 application proof 验证方。
 - trust bundle/revocation cache 超过 policy freshness 时，高风险 mTLS route fail-closed；不能回退成 session-only 或 POTP-only。
 
@@ -154,6 +166,7 @@ SDK 默认只暴露 `sign()` 和受控 HMAC/use 操作，不提供无条件的 `
 
 - WebCrypto non-extractable 主要防止 key/seed 导出，不会使已执行的同源脚本失去调用权限；CSP、Trusted Types、依赖审计和 auth origin 隔离是必需控制。
 - SDK 不自动接受 discovery 下发的任意 issuer、算法、endpoint 或 CA；只能在可信 issuer 和本地 allowlist 内协商。
+- SDK/WASM 不自动接受 discovery 下发的任意 channel issuer、trust bundle、endpoint、suite 或 certificate profile；application-channel bundle 必须由本地锚或已信任的分发签名验证。普通网页若能被同源 XSS 完全改写，不能依靠 WASM 继续保持独立信任。
 - 回调、日志、异常和 trace 必须清理 cookie、Authorization、POTP、challenge、签名、seed 和密码。
 - 下游只接收稳定 subject/tenant/session/key/auth-level/policy claims，不透传原始证书、seed、签名或 roles 作为授权结论。
 
@@ -177,5 +190,6 @@ SDK 默认只暴露 `sign()` 和受控 HMAC/use 操作，不提供无条件的 `
 - revoked/expired credential、session、context、factor 不能因缓存或错误重试恢复为 active。
 - 未认证的客户端头不能决定 subject、tenant、auth level、roles 或授权结论。
 - 生产配置不能静默降级到 HTTP、关闭签名、跳过 body digest 或绕过撤销。
+- `browser-channel-request-protected` 不能静默降级到普通 WebSocket、明文 inner payload、session-only 或伪造的 `mtls_verified`；channel/record/trust/revocation 任一状态无法确认时 fail-closed。
 
-首版发布前至少完成：OCRA/P-256 跨语言向量、challenge 并发/重放、canonicalization、session fixation/refresh reuse、POTP rotation、user-POTP 锁定恢复、mTLS CA/SAN/EKU/撤销、Redis/KMS/CAM/IdP 故障 fail-closed 和外部安全评审。
+核心首版发布前至少完成：OCRA/P-256 跨语言向量、challenge 并发/重放、canonicalization、session fixation/refresh reuse、POTP rotation、Redis/KMS/IdP 故障 fail-closed 和外部安全评审。启用对应可选 profile 的发布再强制完成 user-POTP、mTLS CA/SAN/EKU/撤销，或浏览器 application-channel handshake/record/证书轮换向量、WASM 供应链和 opaque Gateway 转发测试。

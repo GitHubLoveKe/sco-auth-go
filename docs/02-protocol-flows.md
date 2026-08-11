@@ -8,7 +8,7 @@
 - 用户二次认证使用独立 `SCO-USER-OCRA/1`，不复用设备 seed 或状态。
 - HTTP 规范化和 body digest 必须按实际接收请求计算；不能信任客户端提交的 canonical string 或身份头。
 - 认证成功不等于授权成功。SCO 输出 authentication context，资源授权由网关、业务服务或独立 PDP 决定。
-- 静态 `js/css/png` 等 `public-static` 资源不带 POTP；受保护 `/api/**`、`/auth/**`、`/iam/**` 默认按 `request-protected` 执行，bootstrap 接口按专门 profile 处理。
+- 静态 `js/css/wasm/png` 等 `public-static` 资源不带 POTP；受保护 `/api/**`、`/auth/**`、`/iam/**` 默认按 `request-protected` 执行，bootstrap 接口按专门 profile 处理。
 
 ## 2. 版本、编码和算法
 
@@ -25,6 +25,7 @@
 | POTP response | 完整 HMAC 32 bytes，默认 base64url 无 padding 43 字符 |
 | user factor | `SCO-USER-OCRA/1`，独立 seed、factor ID 和 challenge |
 | HTTP digest | SHA-256 `Content-Digest`，按 RFC 9530/HTTP profile 处理 |
+| 浏览器应用通道 | 可选 `SCO-BROWSER-AC/1`：WSS + application certificate PoP + ephemeral P-256 ECDH + HKDF-SHA-256 + AES-256-GCM |
 | 时间 | API 字段使用 RFC 3339 UTC；RFC 9421 `created/expires` 使用 Structured Field Integer Unix 秒；OCRA T 使用 8-byte Unix time-step |
 
 RFC 6287 是 OCRA 的计算规范，不是 HTTP 认证规范。SCO profile 必须声明 Q 的生成、OCRA DataInput 字节顺序、输出编码和错误处理，并提供自有向量；不把任意 HMAC 拼接公式称为 OCRA。
@@ -33,15 +34,17 @@ RFC 6287 是 OCRA 的计算规范，不是 HTTP 认证规范。SCO profile 必�
 
 | profile | 典型路由 | 要求 |
 | --- | --- | --- |
-| `public-static` | `*.js`、`*.css`、`*.png`、字体、公开 favicon | 仅 TLS；不要求 session、签名或 POTP，允许公共缓存。 |
+| `public-static` | `*.js`、`*.css`、`*.wasm`、`*.png`、字体、公开 favicon | 仅 TLS；不要求 session、签名或 POTP，允许公共缓存。 |
 | `login-bootstrap` | login challenge、login、新 session seed 返回 | TLS、login challenge、P-256 key proof、primary identity；按策略可要求 user-POTP。 |
 | `initial-enrollment` | 首个 application credential/CSR | primary identity + 一次性 enrollment transaction/invite/admin approval + 新 key PoP。 |
 | `challenge-issue` | 获取 request/step-up/rotation challenge | 有效 session + CSRF/Origin + 限流；不要求目标 challenge/POTP。 |
+| `channel-bootstrap` | channel challenge、WebSocket Upgrade 和 `SCO-BROWSER-AC/1` 握手 | outer TLS、active session、CSRF/Origin、一次性 channel challenge；不要求已有 channel。 |
 | `signed-only` | 明确列出的低风险幂等读取 | session、一次性 challenge、P-256 签名；不带 POTP。 |
 | `request-protected` | `/api/**`、受保护 `/auth/**`、`/iam/**` | session、P-256 签名、OCRA/POTP、请求 challenge；高风险再 step-up。 |
 | `mtls-request-protected` | 服务间/企业设备/管理入口 | `request-protected` + CAM mTLS、trust/revocation 检查。 |
+| `browser-channel-request-protected` | 需要浏览器端到端密文的 API | `request-protected` + `SCO-BROWSER-AC/1` application certificate handshake/record；不是 native mTLS。 |
 
-profile 由服务端依据 route、tenant、audience 和 auth policy version 选择，客户端不能通过缺少头部协商降级。challenge 响应返回选定 profile/version，客户端只能回显并签名。`/auth` 目录下的 challenge、initial enrollment、login、seed confirm 和 recovery 使用专门 profile；没有 credential/seed/challenge 的 bootstrap 阶段不能要求尚未建立的 proof。
+profile 由服务端依据 route、tenant、audience 和 auth policy version 选择，客户端不能通过缺少头部协商降级。challenge 响应返回选定 profile/version，客户端只能回显并签名。`/auth` 目录下的 challenge、initial enrollment、login、seed confirm、channel establish 和 recovery 使用专门 profile；没有 credential/seed/channel 的 bootstrap 阶段不能要求尚未建立的 proof。
 
 ## 4. HTTP Message Signature Profile
 
@@ -83,12 +86,12 @@ P-256 签名使用 WebCrypto 可生成的 ECDSA SHA-256 key，算法标识固定
 
 ### 5.1 记录和绑定
 
-服务端内部记录至少包含：
+服务端内部使用下列通用 superset；每个 purpose 只允许其 profile 规定的字段：
 
 ```text
 challenge_id
 value_hash
-purpose              login | request | step-up | key-rotation | seed-confirm
+purpose              login | request | step-up | key-rotation | seed-confirm | channel-establish
 tenant_id
 subject_id           optional for anonymous login
 session_key          optional before session creation
@@ -99,11 +102,15 @@ seed_version
 audience
 authentication_profile
 auth_policy_version
-method
-authority
-path
-query_component_hash
-content_digest
+application_channel_credential_id  optional for channel-establish
+channel_profile                    optional for channel-establish
+channel_endpoint                   optional for channel-establish
+channel_max_lifetime               optional for channel-establish
+method                required for request, absent for channel-establish
+authority             required for request, absent for channel-establish
+path                  required for request, absent for channel-establish
+query_component_hash  required for request, absent for channel-establish
+content_digest        required for request, absent for channel-establish
 time_step            optional for user-POTP
 issued_at
 expires_at
@@ -116,9 +123,12 @@ status               issued | consumed | expired | revoked
 
 - `purpose=login|initial-enrollment`：使用 `login-bootstrap`/`initial-enrollment`，不要求 session、POTP 或已有 credential；只做 TLS、泛化响应和严格限流。
 - `purpose=request|step-up|key-rotation|seed-confirm`：使用 `challenge-issue`，要求有效 session cookie/bearer；浏览器同时校验 CSRF token 和 Origin。该接口不要求尚未签发的目标 challenge/POTP。
+- `purpose=channel-establish`：使用 `channel-bootstrap`，要求 active session、CSRF/Origin、application-channel credential、audience、endpoint 和 channel profile；不要求尚未建立的 channel proof。
 - 服务端根据目标 route 决定 audience、authentication profile 和 auth policy version，并写入 challenge；客户端提交的 profile 只做期望值，不能降级服务端结果。
 
 ### 5.3 原子消费
+
+除第 5.4 节的 `channel-establish` 外，普通 challenge 按以下顺序消费：
 
 1. 先检查格式、大小和基础策略，避免任意无效请求放大资源消耗。
 2. 验证 session、credential、签名和 POTP/context 绑定。
@@ -127,6 +137,21 @@ status               issued | consumed | expired | revoked
 5. 过期、撤销或已消费 challenge 不恢复、不延长、不重新绑定。
 
 Redis 可使用 Lua、事务或等价的 compare-and-delete/CAS 语义，禁止 `GET` 后再独立 `DEL`。
+
+### 5.4 Channel challenge
+
+`purpose=channel-establish` 使用通用记录的独立 specialization：`challenge_id/value_hash`、session key、
+tenant、audience、application-channel credential、outer origin/authority、WebSocket
+endpoint、channel profile、target authentication profile、auth policy version、最大 channel lifetime、issued/expires
+和状态。服务端以固定 encoder 计算 `channel_challenge_context_hash` 覆盖这些不可变
+字段；签发时不可能预先绑定尚未产生的 transcript。后续 handshake transcript
+必须包含 challenge ID/value、context hash 和 issued/expires，服务端再与原记录比较。
+
+服务端只有在 client/server PoP、Finished 和 ClientFinished 全部通过后，才以
+`challenge_id + session_key + application_channel_credential_id` 做一次 CAS，并在
+同一事务/等价原子边界创建 active channel state。只有 CAS 获胜的握手收到加密的
+`ChannelEstablished`；并发失败者关闭为 replay。inner request 只消费自己的
+`purpose=request` challenge，不再次消费 channel challenge。
 
 ## 6. 服务发现
 
@@ -140,9 +165,11 @@ Redis 可使用 Lua、事务或等价的 compare-and-delete/CAS 语义，禁止 
     "login-bootstrap",
     "initial-enrollment",
     "challenge-issue",
+    "channel-bootstrap",
     "signed-only",
     "request-protected",
-    "mtls-request-protected"
+    "mtls-request-protected",
+    "browser-channel-request-protected"
   ],
   "signature": {
     "profile": "sco-http-rfc9421-p256-1",
@@ -156,11 +183,19 @@ Redis 可使用 Lua、事务或等价的 compare-and-delete/CAS 语义，禁止 
   },
   "identity_providers": ["ldap", "oidc"],
   "transport": {"https_required": true, "mtls": "route-dependent"},
+  "application_channel": {
+    "required": "route-dependent",
+    "profile": "SCO-BROWSER-AC/1",
+    "transport": "wss",
+    "endpoint": "wss://auth.example.com/v1/auth/channels",
+    "certificate_profile": "browser-application-channel-v1",
+    "trust_bundle_version": "tb-app-channel-42"
+  },
   "auth_policy_version": "auth-policy-1"
 }
 ```
 
-发现文档不能包含 seed、私钥、内部地址、账号是否存在或可关闭安全校验的开关。客户端只接受配置的可信 issuer，并拒绝未知的必需 profile/算法。
+发现文档不能包含 seed、私钥、内部地址、账号是否存在或可关闭安全校验的开关。客户端只接受配置的可信 issuer，并拒绝未知的必需 profile/算法。发现文档不能直接下发一个未被本地锚或签名 bundle 认证的新 CA；application-channel trust bundle 的更新规则见独立 profile。
 
 ## 7. 首个 Credential Enrollment
 
@@ -173,7 +208,13 @@ Redis 可使用 Lua、事务或等价的 compare-and-delete/CAS 语义，禁止 
 5. native/service 若需要 mTLS，再提交独立 P-256 CSR；SCO 作为 RA 调 CAM，完成证书 PoP 和 `signing_credential -> mtls_credential -> subject/device` 绑定。
 6. enrollment transaction 原子消费；重复提交只允许同一 idempotency key、同一 public-key/CSR thumbprint 返回同一结果。
 
-完成 enrollment 后再进入登录流程。丢失全部 credential 时，recovery transaction 使用相同信任模式重新登记，不恢复旧私钥或旧 seed。
+完成 application-signing enrollment 后再进入登录流程。若 tenant policy 启用浏览器
+应用通道，客户端在 login、active session 和必要 seed-confirm 后启动独立强认证
+credential transaction，生成不可导出的 `application_channel_key`，提交
+`browser-application-channel-v1` CSR/PoP；SCO/CAM 建立
+`signing_credential -> application_channel_credential -> subject/device` 绑定。
+该证书只用于 `SCO-BROWSER-AC/1`，不填充 native mTLS 字段。丢失全部 credential 时，
+recovery transaction 使用相同信任模式重新登记，不恢复旧私钥或旧 seed。
 
 ## 8. 登录和 seed 下发
 
@@ -322,7 +363,7 @@ request challenge 的上下文至少包含：
 2. 客户端本地生成独立 P-256 application key 并提交 public JWK/SPKI thumbprint；私钥不上传。
 3. SCO 创建 pending signing credential，验证新 key proof-of-possession，激活后建立 subject/device 绑定。
 4. native/service 另生成 mTLS key/CSR，SCO 按策略调用 CAM issue；v1 不复用 application signing SPKI。
-5. SCO 校验 CAM 返回证书的 SPKI、SAN、EKU、issuer、有效期和撤销版本，再绑定两个 credential。
+5. SCO 校验 CAM 返回 native mTLS 或 application-channel 证书的 SPKI、SAN、EKU、issuer、有效期和撤销版本，再按 profile 建立独立绑定；不同证书用途不能互相填充。
 6. credential rotation 触发当前 session 的 POTP rotation；新 seed 只在 `/v1/auth/potp/rotate` 的新 generation 响应中返回，并完成 seed-confirm，不创建可重复读取旧 seed 的 provision。
 
 证书轮换由 SDK 提前触发，CAM 负责签发/吊销，SCO 负责绑定/激活和 session 影响，Gateway 负责 trust/revocation feed 更新。旧 credential/context 的 overlap 必须短、可审计、有截止时间。
@@ -348,7 +389,58 @@ request challenge 的上下文至少包含：
 | 客户端时钟偏差 | 使用 challenge 返回的 `time_step/server_time` 校准 | 按 challenge issued/expires 和 profile 校验 |
 | 下游 5xx | 仅对幂等或带 idempotency key 请求重试 | challenge 仍只消费一次 |
 
-## 14. mTLS 与应用签名组合
+## 14. 浏览器应用层证书通道
+
+`SCO-BROWSER-AC/1` 是原生 HTTPS 之上的应用层 profile，详细 wire 规则见
+[浏览器 WASM 应用层证书通道 Profile](10-browser-wasm-application-channel.md)。
+它只在服务端 policy 选择 `browser-channel-request-protected` 时启用，不能由
+客户端通过省略头部或声明“不支持”来降级到更弱 profile。
+
+### 14.1 Enrollment 和建立前提
+
+1. 浏览器先完成既有 primary identity、application-signing credential、session 和必要的 seed-confirm；channel certificate 不能作为无 credential bootstrap 的自信任来源。
+2. 浏览器在 WebCrypto 创建独立的不可导出 P-256 channel key。WASM 可以组装 CSR 的 `CertificationRequestInfo`，WebCrypto P1363 signature 必须转换为 PKCS#10 ECDSA DER；私钥不进入 WASM。
+3. SCO 作为 RA 调 CAM 使用独立 application-channel certificate profile 签发 client leaf；SCO 校验 SPKI、SAN、EKU、TTL 和 revocation metadata 后执行 activation proof。
+4. channel 建立前通过 `purpose=channel-establish` challenge 绑定 session、tenant、audience、endpoint、profile 和 policy version；浏览器必须满足 CSRF/Origin 检查。
+
+### 14.2 Handshake 和记录
+
+1. 浏览器通过同源 `wss://.../v1/auth/channels` 完成浏览器管理的 outer TLS 和 WebSocket upgrade；服务端严格校验 Origin 和 subprotocol。
+2. ClientHello 先发送 nonce、临时 P-256 ECDH public key 和 channel challenge，不在明文发送稳定 client certificate。
+3. ServerHello 返回临时 ECDH public key、独立 server application-channel certificate chain、server signature、channel ID/binding 和选定 policy。浏览器用受控 public trust/revocation bundle 在 WASM/受限解析器中验证 RFC 5280 受约束链、SAN/EKU、有效期、freshness 和签名。
+4. 双方用临时 ECDH + HKDF-SHA-256 先派生方向隔离的 handshake/Finished keys；application traffic keys 只有在最终 ClientFinished transcript 验证后派生。application-channel certificate key 只签署 transcript，不能直接加密或派生 record key。
+5. 浏览器在加密的 ClientAuth 中发送 client certificate chain，并用该证书私钥对同一 transcript 做 PoP；SCO/terminator 独立检查证书状态、session binding、audience 和 revocation freshness。
+6. 双方完成 ServerFinished/ClientFinished 后，服务端原子消费 channel challenge 并创建短期 channel state，再发送加密 `ChannelEstablished`；任一证书、signature、Finished、CAS 或 AEAD 验证失败都 fail-closed。
+7. 每个方向使用独立 AES-256-GCM key/IV 和单调 sequence；重复、回退、跳号、跨 channel 或方向错误的 record 拒绝。第一版达到阈值时用新 challenge/ephemeral key 重建 channel，不在原 channel 重置 sequence。channel 过期、session/certificate 撤销或 trust freshness 超限时关闭。
+
+### 14.3 与现有请求 proof 的关系
+
+第一版内层 request 仍携带适用的 RFC 9421 P-256 signature、request challenge 和
+OCRA/POTP。channel terminator 解密后按现有 `request-protected` 语义验证实际
+inner method/path/query/content digest，再向 SCO 提交可信 channel context。
+
+`browser-channel-request-protected` 的 `purpose=request` challenge 也必须通过已建立
+channel 的加密 `RequestChallengeRequest/Response` control record 获取。客户端不能
+先调用 outer `/v1/auth/challenges` 暴露 inner method/path/query/content digest，再
+声称 Gateway 看不到 inner metadata。terminator 从 channel state 派生 session、
+credential、tenant 和 audience，并把解密后的目标请求上下文交给 challenge service。
+
+application-channel certificate、channel ID、transcript hash 和 record sequence
+只能进入新增的 `application_channel` context，不能写入 `transport.mtls_verified`
+或填充 `mtls_cert_thumbprint`。这保证“应用层类 mTLS”和 native mTLS 的审计、撤销
+及策略语义不混淆。
+
+### 14.4 Gateway 边界
+
+Gateway 可以验证 outer TLS、Origin、frame size、限流和自身 attestation，然后通过
+内部 mTLS + signed envelope 转发 opaque frames。若 Gateway 不属于 inner plaintext
+信任边界，必须由 SCO/专用 channel terminator 解密和验证；Gateway 不能依据客户端
+自报的 certificate header、channel ID 或 inner digest 放行。
+
+该模式不是 TLS passthrough：外层 TLS 可以在 Gateway 终止，但内层 frame 仍端到端
+加密。与此同时，outer host、endpoint、cookie、大小和时序仍可能被 Gateway 看到。
+
+## 15. mTLS 与应用签名组合
 
 mTLS 证明连接上的 client certificate，P-256 应用签名绑定具体 HTTP 请求，OCRA/POTP 绑定服务端一次性 challenge。三者互补但不互相替代：
 
@@ -357,6 +449,6 @@ mTLS 证明连接上的 client certificate，P-256 应用签名绑定具体 HTTP
 - v1 的 application signing credential 与 CAM mTLS credential 使用两个独立 P-256 key，并由 SCO 显式绑定。
 - TLS 在网关终止时，网关只能通过内部受认证链路传递可信证书属性；不能让客户端伪造 `X-Client-Cert`。
 
-## 15. HTTP 开发模式
+## 16. HTTP 开发模式
 
 HTTP 仅允许 loopback、非生产、测试账号、测试 seed 和不出网的协议测试。SDK 默认拒绝共享网络、容器入口和真实租户使用 HTTP；任何真实密码、session、POTP seed 或生产证书都不能在该模式传输。

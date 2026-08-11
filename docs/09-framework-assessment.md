@@ -14,7 +14,7 @@
 
 SCO 的准确定位应是：
 
-> 面向浏览器、原生客户端和服务间调用的高保证请求认证框架，使用服务端会话、P-256 应用签名和一次性 OCRA/POTP 请求证明，把主体、凭据、会话、受众和实际 HTTP 请求绑定在一起。
+> 面向浏览器、原生客户端和服务间调用的高保证请求认证框架，使用服务端会话、P-256 应用签名和一次性 OCRA/POTP 请求证明，把主体、凭据、会话、受众和实际 HTTP 请求绑定在一起；可选浏览器应用通道在原生 HTTPS 上增加证书认证的内层 AEAD。
 
 SCO 不应被描述为通用身份平台或 OAuth/OIDC 的替代品。它不负责业务授权、企业目录、完整风控或 CA 私钥管理；OIDC、LDAP/AD、CAM 和外部 PDP 均是其集成对象。
 
@@ -60,6 +60,7 @@ external authorization / downstream API
 | Secret Protector | seed envelope、密钥版本和解封装 | 核心接口，KMS/HSM 是生产适配器 |
 | Gateway/PEP | TLS 终止、路由 enforcement、原始请求 attestation | 集成适配器，首版只需一个参考实现 |
 | CAM/mTLS | client certificate 生命周期和撤销 feed | 可选高保证能力 |
+| Browser application channel | `SCO-BROWSER-AC/1`、独立证书、WASM/WebCrypto、opaque frame terminator | 可选高保证能力，不是 native mTLS |
 | User-POTP | 登录增强、step-up 和恢复 | 可选能力，不应阻塞核心请求认证闭环 |
 | Audit/PDP integration | 安全事件和外部授权衔接 | 审计契约属于核心，后端可替换 |
 
@@ -72,6 +73,7 @@ external authorization / downstream API
 | OpenAPI/schema/code registry | 尚未生成 | 尚无机器可读契约 |
 | Go 服务和 SDK | 未实现 | 模块边界尚未经代码验证 |
 | TypeScript/WebCrypto SDK | 未实现 | 浏览器 seed 导入和代理边界尚未经验证 |
+| WASM application-channel SDK | 未实现 | handshake/record、证书链、WebCrypto bridge、供应链和浏览器兼容性尚未经验证 |
 | Gateway/CAM 适配 | 未实现 | 部署拓扑和请求规范化风险尚未经验证 |
 | 测试和基准 | 未实现 | 安全、性能和可用性结论均待实证 |
 
@@ -94,7 +96,7 @@ SCO 只证明请求身份和持有关系，资源、角色和数据权限交给�
 
 #### 路由分级
 
-`public-static`、`signed-only`、`request-protected` 和 `mtls-request-protected` 允许部署按风险选择成本。服务端决定 profile 且客户端不能自行降级，这比“所有路由使用同一套 header”更安全、更通用。
+`public-static`、`signed-only`、`request-protected`、`mtls-request-protected` 和 `browser-channel-request-protected` 允许部署按风险选择成本。服务端决定 profile 且客户端不能自行降级，这比“所有路由使用同一套 header”更安全、更通用。
 
 #### 服务端状态是真相源
 
@@ -194,6 +196,21 @@ RFC 9421 和 RFC 9530 的正确使用方向合理，但实际网关还必须处�
 
 **建议**：在 v1 明确支持矩阵。无法可靠重算原始请求的模式应显式拒绝，而不是由不同 Gateway 自行解释。参考 Gateway 必须和 SDK 使用同一组接受/拒绝向量。
 
+### 4.9 WASM 应用通道的新增复杂度
+
+`SCO-BROWSER-AC/1` 能解决“Gateway 只转发密文但仍需要浏览器证书身份”的特定
+问题，但它不是把浏览器变成 native mTLS。新增复杂度包括：
+
+- CAM 需要独立 client/server application-channel certificate profile、intermediate、EKU、revocation feed 和 rotation 状态。
+- 浏览器需要 CSR DER 组装、不可导出 WebCrypto key bridge、X.509 path/profile 校验、临时 ECDH、HKDF、AES-GCM record、sequence/re-handshake 和 WebSocket 生命周期。
+- 当前 Gateway/SCO 契约默认能看到明文 HTTP method/path/body；opaque channel 需要 channel terminator 重新解析 inner request，并同时绑定 outer route/audience/attestation。
+- HTML/JS/WASM/trust bundle 的代码分发会成为新的信任假设；混淆、worker 和 SRI 不能抵抗完全控制同源 origin 的攻击者。
+- 证书握手、每请求 challenge、P-256/OCRA、KV/KMS 和 AEAD 的叠加成本必须用实际浏览器和网关基准验证。
+
+**建议**：先把它作为独立、服务端显式选择的可选 profile，在一个固定 audience 和
+一个 channel terminator 上完成 vectors、fake CAM、opaque Gateway 和撤销测试；
+第一版继续保留 request-level P-256/OCRA proof，不把握手成功解释为 `mtls_verified`。
+
 ## 5. 通用性评估
 
 ### 5.1 适合作为稳定核心的能力
@@ -213,6 +230,7 @@ RFC 9421 和 RFC 9530 的正确使用方向合理，但实际网关还必须处�
 - Nginx、APISIX 或其他 Gateway。
 - CAM、证书和 revocation feed。
 - WebCrypto、Keychain、Keystore、TPM 和 service KMS keystore。
+- WASM protocol core、WebSocket/WebTransport channel adapter 和 application-channel certificate provider。
 
 ### 5.3 不宜写死在核心中的部署假设
 
@@ -279,12 +297,14 @@ SCO 的自定义 wire profile、每请求 challenge 和可信 Gateway 拓扑决�
 - 明确首批使用方、目标攻击模型、延迟目标、吞吐目标和可用性目标。
 - 冻结核心能力、可选适配器和后续增强的边界。
 - 完成浏览器 seed 导入、双 proof 和可信 Gateway 的安全可行性原型。
+- 若首批确有端到端密文需求，完成 fake CAM + TypeScript/WebCrypto + WASM 的 `SCO-BROWSER-AC/1` handshake/record 原型，明确代码分发信任和 XSS 剩余风险。
 - 选择一个参考 Gateway，不同时实现两个生产适配器。
 
 ### 阶段 B：协议内核
 
 - 冻结安全参数表、OCRA profile 和 RFC 9421 profile。
 - 完成 Go/TypeScript 独立实现和跨语言正负向向量。
+- 若 Gate A 保留 application-channel 路线，冻结其 fixed field encoding、certificate profile、transcript、HKDF/AES-GCM、sequence/re-handshake 和 browser/WebCrypto ABI 向量；WASM 不是必需的密码学原语。
 - 生成 OpenAPI、JSON schema、状态码 registry 和 conformance runner。
 
 ### 阶段 C：最小纵向闭环
@@ -302,7 +322,7 @@ SCO 的自定义 wire profile、每请求 challenge 和可信 Gateway 拓扑决�
 
 ### 阶段 E：可选增强
 
-- User-POTP、正式 OIDC/LDAP adapter、CAM/mTLS 和第二个 Gateway。
+- User-POTP、正式 OIDC/LDAP adapter、CAM/mTLS、`SCO-BROWSER-AC/1` 生产化和第二个 Gateway。
 - challenge 预取、WebAuthn/passkey、多区域和更高性能模式。
 
 具体任务、优先级和完成状态见 [`TODO.md`](../TODO.md)。
@@ -315,12 +335,14 @@ SCO 的自定义 wire profile、每请求 challenge 和可信 Gateway 拓扑决�
 - 代理 rewrite、重复 header、query、压缩和 body 规则已经冻结。
 - Session、Challenge、Credential 和 DynamicTokenContext 状态机有 schema 和原子操作定义。
 - 浏览器 seed provision 原型已经明确可保护范围和 XSS 剩余风险。
+- 若启用 application channel，WASM/WebCrypto handshake、证书链、record replay、opaque Gateway 和 artifact integrity 原型已经通过门禁。
 - 每请求 challenge 的性能预算和首轮测量结果可接受。
 
 ### 9.2 进入生产试用前
 
 - 一个 Gateway、一个生产 KV 和一个生产 KMS 适配器通过同一 conformance suite。
 - replay、并发消费、refresh reuse、撤销传播和依赖故障测试通过。
+- 若生产试用启用 application channel，其 certificate rotation/revoke、transcript/AEAD/sequence、trust freshness、WASM artifact rollback 和 channel terminator 故障测试通过。
 - 敏感信息不出现在 URL、日志、trace、错误和下游身份头。
 - 受保护路由在 Redis、KMS、IdentityProvider 或 policy 无法确认时保持 fail-closed。
 - 有容量模型、SLO、运行手册、密钥轮换和事件响应流程。

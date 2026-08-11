@@ -21,7 +21,7 @@
 - SCO 不替代企业目录、完整的授权/PDP、风控系统或 CAM/CA。
 - SCO 不保存客户端应用签名私钥或 mTLS 私钥，也不承诺在客户端运行环境完全失陷后继续保护身份。
 - SCO 不发明新的密码学原语；POTP 使用 RFC 6287 OCRA-1 计算内核，HTTP 签名使用 RFC 9421。
-- 生产不支持明文 HTTP。浏览器 mTLS 不作为公网 Web 的默认要求。
+- 生产不支持明文 HTTP。浏览器原生 mTLS 不作为公网 Web 的默认要求；可选的浏览器应用层证书通道必须使用独立 profile，不能冒充原生 mTLS。
 
 ## 3. 对原始草案的评审结论
 
@@ -53,21 +53,23 @@
 
 | route profile | 典型范围 | 要求 |
 | --- | --- | --- |
-| `public-static` | `*.js`、`*.css`、`*.png`、字体和公开 favicon | 仅服务端 TLS；不要求 session、签名或 POTP，不从这些响应建立认证状态。 |
+| `public-static` | `*.js`、`*.css`、`*.wasm`、`*.png`、字体和公开 favicon | 仅服务端 TLS；不要求 session、签名或 POTP，不从这些响应建立认证状态。 |
 | `login-bootstrap` | 登录、匿名 login challenge、新 session seed 返回 | TLS + login challenge + P-256 key proof + primary identity；按策略再要求 user-POTP；没有既有 POTP 时不能自依赖。 |
 | `initial-enrollment` | 首个 application credential/CSR 登记 | primary identity + 一次性 enrollment transaction/invite/admin approval + 新 key PoP；不要求已有 credential。 |
 | `challenge-issue` | 已登录用户获取 request/step-up/rotation challenge | 有效 session + CSRF/Origin 校验 + 限流；不要求尚未签发的目标 challenge 或目标 POTP。 |
+| `channel-bootstrap` | 获取 channel challenge、WebSocket Upgrade 和 application-channel 握手 | 原生 TLS + active session + CSRF/Origin + 一次性 channel challenge；不能要求尚未建立的 channel。 |
 | `signed-only` | 明确列出的低风险、幂等、非敏感读取 | session + 一次性 challenge + P-256 HTTP signature；不带 POTP，但不能接受静态可重放签名。 |
 | `request-protected` | `/api/**`、受保护的 `/auth/**`、`/iam/**` | session + P-256 HTTP signature + `SCO-POTP-OCRA/1` + challenge；必要时叠加 mTLS 和 step-up。 |
 | `mtls-request-protected` | 服务间、企业设备和高风险管理入口 | 上述请求证明 + CAM 信任链的 mTLS；mTLS 不能替代应用签名和 challenge。 |
+| `browser-channel-request-protected` | 需要浏览器端端到端应用通道的 API | `request-protected` + `SCO-BROWSER-AC/1` 证书握手和内层 AEAD；不设置 `mtls_verified`。 |
 
-客户端不能通过省略头部协商降级；服务端根据 host、route、tenant 和版本化 policy 决定 profile。challenge 响应返回服务端选定的 profile/policy version，客户端只回显并纳入签名。`/auth` 下的 challenge、enrollment、login、seed confirm 和 recovery 使用各自 bootstrap profile，不能机械地套用已登录数据面规则。
+客户端不能通过省略头部协商降级；服务端根据 host、route、tenant 和版本化 policy 决定 profile。challenge 响应返回服务端选定的 profile/policy version，客户端只回显并纳入签名。`/auth` 下的 challenge、enrollment、login、seed confirm、channel establish 和 recovery 使用各自 bootstrap profile，不能机械地套用已登录数据面规则。
 
 ### 4.3 Seed 下发与安全存储
 
 - 每个创建新 session 的成功 login transaction 都创建独立 POTP context，并在该 transaction 的响应中逻辑一次下发 seed；不是“账号一生只下发一次”。响应必须 `Cache-Control: no-store`，不得进入 URL、cookie、日志、trace 或错误详情。
 - login 使用 `login_transaction_id + Idempotency-Key + kid` 固定结果；pending TTL 内的安全重试只能返回同一 transaction 结果，确认超时后 session/context 一并撤销并重新登录。refresh、普通 API、已有 session 内 re-auth 和 seed confirm 不返回 seed，也不存在读取旧 seed 的补发接口。
-- v1 将受控 TLS 终止 Gateway 纳入 seed 信任边界，要求禁用缓存/日志并使用内部 mTLS；不允许 Gateway 看到 seed 的部署必须把 seed 响应直通到 SCO。HPKE 需要独立 recipient key 和 envelope profile，留作后续增强，不在 v1 暗示可直接复用 P-256 signing key。
+- v1 将受控 TLS 终止 Gateway 纳入 seed 信任边界，要求禁用缓存/日志并使用内部 mTLS；不允许 Gateway 看到 seed 的部署必须把 seed 响应直通到 SCO。HPKE 和浏览器应用层证书通道都需要独立的 recipient/key/certificate profile，不能直接复用 P-256 signing key；它们不改变浏览器原生 TLS 的信任边界。
 - 服务端首选 CSPRNG 生成 32 字节 seed，并用 KMS envelope encryption 保护。确定性派生只能使用 KMS/HSM 强密钥和完整域分离，不能使用 `hash(public_key || salt)`。
 - 原生/服务 SDK 使用 Keychain、Keystore、TPM、KMS 等安全存储；浏览器使用 WebCrypto non-extractable `CryptoKey` 和受控 IndexedDB。不可导出不等于 XSS 不能调用密钥，浏览器仍必须使用独立认证 origin、CSP、Trusted Types、严格 CSRF/CORS 和依赖审计。
 
@@ -111,6 +113,16 @@ SDK 通过 callback/provider 接收一次性 primary authentication 结果，不
 - 外部 TLS/mTLS 可在 Nginx/APISIX 终止。网关使用 CAM trust bundle 做预检，再经内部 mTLS 和签名 envelope 把可信证书上下文及 rewrite 前请求摘要交给 SCO；SCO 做最终 credential、签名、POTP、session 校验。
 - SDK 负责生成新 key/CSR、按 CAM 证书有效期提前发起轮换；CAM 负责签发和撤销，SCO 负责绑定/激活和 session 影响，网关负责 trust/revocation feed 热更新。旧证书只允许受控的短暂 overlap。
 
+### 4.9 浏览器 WASM 应用层证书通道（可选 profile）
+
+- `SCO-BROWSER-AC/1` 是叠加在原生 HTTPS 之上的应用层通道协议。浏览器通过 `wss://` 使用 WebSocket binary frame，WASM 负责固定编码、证书 profile 解析、transcript 和 record 状态机，WebCrypto 负责不可导出 key 的签名、ECDH、HKDF 和 AES-GCM 操作。
+- 该通道的 client/server certificate 使用 CAM 独立的 application-channel certificate profile/intermediate；客户端证书只在内层握手中发送和证明，**不是**浏览器 TLS ClientHello 的 mTLS 证书。它不能满足 `mtls-request-protected`，也不能填充 `transport.mtls_verified`。
+- application-channel certificate key、现有 application-signing key、native mTLS key 和每通道 ephemeral ECDH key 必须分离。证书只绑定 subject/device 和用途，不直接赋予业务 role/action。
+- 第一版 `browser-channel-request-protected` 保留现有 session、P-256 HTTP signature、OCRA/POTP、challenge 原子消费和 Gateway attestation，只增加证书认证的加密通道；不能因握手成功而隐式降级或删除请求级 proof。
+- WASM 混淆只提高逆向成本，不抵抗同源 XSS、恶意扩展、被替换的 HTML/JS/WASM 或完全失陷终端。若要把 Gateway 视为不可信，必须另外解决静态代码和 trust bundle 的独立分发信任；SRI/WASM 不可读性不能单独提供该保证。
+- Gateway 可以转发 opaque channel frame，但必须由 SCO/专用 channel terminator 解密并验证 inner request；外层 TLS 终止、内层应用密文转发和 TLS passthrough 是三个不同拓扑。
+- 详细的证书 profile、握手、密钥派生、record、错误和 conformance 门禁见 [浏览器 WASM 应用层证书通道 Profile](10-browser-wasm-application-channel.md)。
+
 ## 5. 默认认证链路
 
 1. 客户端加载已登记 P-256 application key；首台设备先通过 primary identity 和一次性 enrollment transaction 登记新 key。需要 mTLS 的 native/service 另加载 CAM client certificate。
@@ -147,11 +159,11 @@ SDK 通过 callback/provider 接收一次性 primary authentication 结果，不
 
 - OCRA Q 的逐字段二进制编码、suite 字符串、base64url 43 字符输出和跨语言 test vectors。
 - 各 route profile 的完整 allowlist、`/auth` bootstrap 例外、CSRF/CORS 和缓存头策略。
-- seed 登录响应的受信 Gateway/直通 SCO 拓扑、login 幂等重试和 confirm 超时语义；HPKE 作为后续独立 profile。
+- seed 登录响应的受信 Gateway/直通 SCO 拓扑、login 幂等重试和 confirm 超时语义；HPKE 与 `SCO-BROWSER-AC/1` 作为后续独立 profile。
 - session namespace 与拆分 context store 的具体 schema、Redis/KMS 权限和原子 rotation 操作。
-- CAM certificate profile 的 SAN namespace、有效期和撤销最大陈旧时间；v1 使用独立 mTLS/application credential。
+- CAM certificate profile 的 SAN namespace、有效期和撤销最大陈旧时间；native mTLS 与 `SCO-BROWSER-AC/1` application-channel certificate 使用独立 profile。
 - `IdentityProvider` 适配器的断言字段、链接/解绑和账号恢复责任。
 
 ## 7. 结论
 
-本轮方案可以进入协议冻结和原型阶段，但不能把“证书 + OTP + session”简单实现成几个可选 header。首版应优先实现 `initial-enrollment`、`login-bootstrap`、`challenge-issue`、`request-protected` 和 CAM-managed mTLS，先完成 OCRA/RFC 9421 向量、session/context 状态机、网关代理边界和浏览器 XSS/CSRF 评审，再扩展更多算法、浏览器 mTLS、HPKE 和高性能缓存模式。
+本轮方案可以进入协议冻结和原型阶段，但不能把“证书 + OTP + session”简单实现成几个可选 header。核心首版仍应优先实现 `initial-enrollment`、`login-bootstrap`、`challenge-issue` 和 `request-protected`；`SCO-BROWSER-AC/1` 先作为有明确 threat model 的可选原型，与 CAM-managed native mTLS、HPKE 和浏览器托管 mTLS 分开验收。只有完成 handshake/record 向量、opaque Gateway 拓扑、WASM 供应链和浏览器 XSS/CSRF 评审后，才可提升为部署级 profile。
