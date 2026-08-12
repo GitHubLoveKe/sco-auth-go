@@ -14,7 +14,7 @@
 ## 本轮设计决策
 
 - [x] **POTP 规范**：`POTP` 保留为产品能力名，v1 wire profile 使用 `SCO-POTP-OCRA/1`，计算内核采用 RFC 6287 OCRA-1/HMAC-SHA-256；SCO 额外定义 HTTP 绑定、challenge TTL 和原子消费。
-- [x] **路由策略**：静态 `js/css/png`、字体等 `public-static` 资源不带 POTP；受保护 `/api/**`、`/auth/**`、`/iam/**` 默认使用 `request-protected`，另有 `initial-enrollment`、`challenge-issue`、`login-bootstrap` 和显式 `signed-only` 例外。
+- [x] **路由策略**：静态 `js/css/wasm/png`、字体等 `public-static` 资源不带 POTP；受保护 `/api/**`、`/auth/**`、`/iam/**` 默认使用 `request-protected`，另有 `initial-enrollment`、`challenge-issue`、`login-bootstrap` 和显式 `signed-only` 例外。
 - [x] **seed 下发**：每个创建新 session 的 login transaction 响应逻辑一次下发 session context seed；响应 `no-store`，需 seed-confirm，refresh/普通 API 不返回旧 seed；v1 受控 Gateway 可属于 seed 信任边界，HPKE 后续另建 profile。
 - [x] **客户端证书**：native/service 由 SDK 本地生成 key/CSR，经 SCO RA 调 CAM 签发；客户端只携带 CAM 公有 trust bundle。公网浏览器默认不启用 mTLS，使用 WebCrypto application credential。
 - [x] **用户二次因子**：首版使用独立长字符串 `SCO-USER-OCRA/1`，不采用 6/8 位 TOTP，不复用设备 POTP seed。
@@ -33,7 +33,8 @@
 - [ ] **P0** 冻结“核心能力 / 参考适配器 / 可选增强”矩阵；确认 User-POTP、真实 CAM、第二个 Gateway 和正式 LDAP/OIDC adapter 是否阻塞核心 MVP。
 - [ ] **P0** 完成最小纵向原型：test IdentityProvider、initial enrollment、login/session/seed-confirm、一次 `request-protected` 请求、并发 replay 拒绝和 logout/revoke；原型阶段允许使用内存 repository 和测试 secret protector。
 - [ ] **P0** 为 browser、native、service 分别建立 session token、P-256 key、POTP seed 和终端失陷的攻击收益矩阵，说明双 proof 的独立收益、剩余风险和 route profile 选择依据。
-- [ ] **P0** 验证浏览器 seed provision/import 到 non-extractable WebCrypto key 的完整流程，记录 seed 暂存、同源 XSS 可调用边界、auth origin 和 Gateway 信任边界。
+- [ ] **P0** 验证浏览器 seed provision/import 到 non-extractable WebCrypto key 的完整流程，记录 seed 暂存、Rust/WASM 与 WebCrypto 的数据边界、同源 XSS 可调用边界、auth origin 和 Gateway 信任边界。
+- [ ] **P0** 冻结浏览器 Rust/WASM 设计：Rust target/toolchain、WASM ABI schema、prepared/final Fetch `Request` 支持矩阵、Worker 高层 API、CSRF token、跨标签页锁、输入/内存上限、asset manifest、页面/Worker CSP、浏览器支持矩阵和 fail-closed 行为；明确同源 Worker/IndexedDB 不能隐藏 `CryptoKey` handle，WASM 不接收 seed/private key，配置为 WASM 的 SDK 不在单次失败后透明切换实现。
 - [ ] **P0** 建立可量化性能预算：目标 RPS、p50/p95/p99、challenge 额外 RTT、每请求 KV/KMS 操作数、body digest/缓冲上限、热点 session 和批量撤销成本。
 - [ ] **P0** 用原型压测每请求 challenge、P-256 + OCRA 验证和 challenge CAS；在数据达标前不把 challenge 预取、验证缓存或多区域方案写入 v1 基线。
 - [ ] **P0** 冻结 v1 HTTP 支持矩阵：body 大小、流式上传、chunked、压缩、重复 header、原始 query、path rewrite 和内部重编码；无法可靠验签的模式必须显式拒绝。
@@ -43,15 +44,15 @@
 ### 建议执行顺序
 
 1. **Gate A：定位与可行性**：完成本节的场景、范围、浏览器安全和性能原型。
-2. **Gate B：协议内核**：完成安全参数、Go/TypeScript 向量、schema、OpenAPI 和 conformance runner。
+2. **Gate B：协议内核**：完成安全参数、Go/Rust 向量、schema、OpenAPI 和 conformance runner，并完成 TypeScript/WebCrypto 浏览器集成验证。
 3. **Gate C：最小纵向闭环**：用测试适配器跑通 enrollment 到 request proof，不并行实现全部 P1 组件。
-4. **Gate D：生产参考实现**：接入生产 KV/KMS、一个 Gateway 和最小 Go/TypeScript SDK。
+4. **Gate D：生产参考实现**：接入生产 KV/KMS、一个 Gateway、Go SDK 和 Rust/WASM + TypeScript/WebCrypto 浏览器 SDK。
 5. **Gate E：可选增强**：按已确认需求交付 User-POTP、CAM/mTLS、第二个 Gateway、正式身份源和多区域能力。
 
 ## P0：协议和安全参数冻结
 
 - [ ] **P0** 冻结 `SCO-POTP-OCRA/1`：suite `OCRA-1:HOTP-SHA256-0:QH64-T30S`、Q typed-field 编码、DataInput 字节顺序、完整 HMAC 输出和 base64url 43 字符。
-- [ ] **P0** 核对 RFC 6287 `t=0`、Q hex/padding 和已知 errata，完成 Go/TypeScript 独立实现的字节级互操作评审。
+- [ ] **P0** 核对 RFC 6287 `t=0`、Q hex/padding 和已知 errata，完成 Go/Rust 独立实现的字节级互操作评审，并验证 TypeScript/WebCrypto 浏览器集成。
 - [ ] **P0** 冻结 RFC 9421 P-256 profile：covered components、`@method/@query` 原样语义、P1363 signature value/Structured Field 编码、`created/expires` Unix Integer、`Content-Digest`、代理 canonicalization 和签名有效期。
 - [ ] **P0** 冻结 route profile 表：`public-static`、`initial-enrollment`、`challenge-issue`、`login-bootstrap`、`signed-only`、`request-protected`、`mtls-request-protected` 的完整路径 allowlist 和 bootstrap 例外。
 - [ ] **P0** 冻结 seed 登录响应：每新 session 一次、`login_transaction_id + Idempotency-Key`、pending/active/revoked 状态、seed-confirm、确认超时、受控 Gateway 信任边界和 TLS passthrough 方案。
@@ -73,6 +74,7 @@
 - [ ] **P0** 将状态码表转为 code registry，冻结 code 不复用和 route profile 错误映射。
 - [ ] **P0** 生成 OpenAPI、JSON schema 和协议 conformance runner，并由 CI 校验其与版本化安全参数、状态码和 test vectors 一致。
 - [ ] **P0** 生成 RFC 9421、RFC 9530 和 OCRA/POTP 的跨语言正负 test vectors。
+- [ ] **P0** 用 Go 与 Rust 独立实现验证上述 vectors，并验证 `wasm32-unknown-unknown` 产物和 TypeScript/WebCrypto Worker 集成的字节级一致性。
 
 ## P1：认证服务 MVP
 
@@ -97,17 +99,18 @@
 - [ ] **P1** 为选定的首发 Gateway 实现 route profile、rewrite 前请求捕获、body digest、内部 mTLS/signed envelope 和身份头清理。
 - [ ] **P1** 实现最小 Go SDK 的 `KeyStore`、`DynamicTokenProvider`、primary identity callback、`SessionStore`、`Transport`、`Clock`；不为尚未进入 MVP 的可选能力预建空接口。
 - [ ] **P1** 实现 Go SDK 的 login/seed import、challenge/OCRA、RFC 9421 P-256、refresh/logout/rotation 高层流程。
-- [ ] **P1** 实现 TypeScript/WebCrypto SDK 的 non-extractable P-256/HMAC key、HttpOnly cookie 协作和 CSP/CSRF 示例。
+- [ ] **P1** 实现 Rust/WASM 浏览器协议核心和 TypeScript/WebCrypto Dedicated Auth Worker：non-extractable P-256/HMAC key、HttpOnly cookie 协作、受控请求发送、CSP/CSRF 和 content-hashed 静态资源发布。
 - [ ] **P1** 实现幂等重试、server time 校准、未知提交结果、rotation `recommended/required` 和随机抖动。
 - [ ] **P1** 生成 SDK compatibility matrix，并验证已发布 SDK 与当前协议版本的兼容范围。
 
 ## P1：测试与安全验证
 
-- [ ] **P1** 验证 OCRA/P-256/Content-Digest 跨语言向量，包括 `t=0`、Q padding、P1363/DER 拒绝和 Structured Field 编码。
+- [ ] **P1** 验证 Go/Rust/WASM/WebCrypto 的 OCRA、RFC 9421 signature base/P1363 和 Content-Digest 跨语言向量，包括 `t=0`、Q padding、P1363/DER 拒绝和 Structured Field 编码；ECDSA 生成签名分别验签，不要求随机签名字节相等。
 - [ ] **P1** 测试 challenge/POTP 并发消费、replay、expiry、context revoke 和多实例竞态。
 - [ ] **P1** 测试 method/path/query/body、重复 header、代理 rewrite、chunked body、压缩和 Unicode/编码边界。
 - [ ] **P1** 测试 session fixation、cookie/CSRF、idle/absolute expiry、refresh reuse、批量 logout 和撤销传播。
 - [ ] **P1** 测试浏览器 XSS 场景对 non-extractable key 的调用边界、CSP/Trusted Types 和 auth origin 隔离。
+- [ ] **P1** 测试 WASM/glue/Worker 的 MIME、asset version/ABI 失配、缓存切换、页面/Worker CSP、prepared/final `Request` 一致性、redirect 拒绝、CSRF/Origin、同源 key handle 风险、跨标签页 refresh/rotation 锁、WASM trap、输入上限和 fail-closed 行为；确认 WASM 混淆不被误当作 XSS、秘密保护或独立完整性证明。
 - [ ] **P1** 测试 TLS termination、内部 gateway envelope 伪造和客户端身份头注入。
 - [ ] **P1** 注入 Redis/KMS/IdentityProvider/policy/clock/audit 故障，确认受保护路由 fail-closed。
 - [ ] **P1** 完成 dependency scan、SBOM、secret scan、static analysis、fuzz、log redaction 和外部 penetration test。
@@ -137,7 +140,7 @@
 - [ ] 任意 challenge 在并发环境最多成功一次；replay 有稳定业务码和审计事件。
 - [ ] credential、POTP context 和 session 均可独立 revoke/rotate/recover；启用 mTLS/User-POTP 时，对应 certificate/factor 同样满足要求。
 - [ ] Redis/KMS/IdentityProvider/policy 不可用时，受保护路由不会 fail-open；启用 CAM 时其故障同样不能转换为 allow。
-- [ ] Go SDK、TypeScript/WebCrypto SDK 和一个首发参考 Gateway 通过同一协议向量及 conformance suite。
+- [ ] Go SDK、Rust/WASM + TypeScript/WebCrypto 浏览器 SDK 和一个首发参考 Gateway 通过同一协议向量及 conformance suite。
 - [ ] 完成浏览器 XSS/CSRF 评审、外部安全评审、渗透测试、运行手册和事件响应演练。
 
 ## 仍需产品/部署确认

@@ -60,6 +60,7 @@ SCO 的目标不是让请求带一个不可读字符串，而是保证：
 | 日志泄露 | 默认 redaction；禁止 token、seed、私钥、challenge 明文、原始签名和完整敏感 body。 |
 | 配置降级 | 启动 schema/range/互斥校验；生产 profile 禁止 HTTP、关闭签名或跳过撤销。 |
 | SDK/供应链篡改 | 依赖锁定、签名发布、SBOM、最小权限、密钥泄露扫描和安全更新机制。 |
+| WASM 逆向或篡改 | WASM 只能提高静态逆向成本；content-hashed 发布解决缓存/版本一致性，TLS、最小 CSP、受控供应链、SBOM 和服务端重新验证承担安全控制。同源 manifest/hash 不是 origin 失陷后的独立信任锚；WASM 不保存秘密，不作为认证信任根。 |
 
 ## 4. 密码学基线
 
@@ -85,7 +86,7 @@ SCO 的目标不是让请求带一个不可读字符串，而是保证：
 
 `Content-Digest` v1 只接受唯一 `sha-256` Structured Field member，输入是去除 transfer framing 后、Content-Encoding 解码前的 message content bytes；存在时必须同时覆盖 `content-type` 和 `content-encoding`。Gateway 不得在客户端验签前后重压缩或改写同一 content。
 
-OCRA 第三方库可能对 `t=0`、Q hex 解码和历史 errata 处理不同，首版必须有原始字节 test vectors 和至少 Go/TypeScript 两个独立实现的互验。
+OCRA 第三方库可能对 `t=0`、Q hex 解码和历史 errata 处理不同，首版必须有原始字节 test vectors 和至少 Go/Rust 两个独立实现的互验；TypeScript/WebCrypto 负责验证浏览器集成边界。
 
 ### 4.3 随机数和派生
 
@@ -153,6 +154,9 @@ SDK 默认只暴露 `sign()` 和受控 HMAC/use 操作，不提供无条件的 `
 ## 8. 浏览器、SDK 和日志风险
 
 - WebCrypto non-extractable 主要防止 key/seed 导出，不会使已执行的同源脚本失去调用权限；CSP、Trusted Types、依赖审计和 auth origin 隔离是必需控制。
+- Rust/WASM 可封装确定性协议编码，减少业务脚本直接拼接 OCRA 和 RFC 9421 字节，但其线性内存和二进制均可被客户端观察。seed、P-256 private key、`CryptoKey`、cookie 和密码不得进入 WASM；HMAC/ECDSA 只由 WebCrypto 执行。
+- Dedicated Auth Worker 可以减少业务层接触 signing/HMAC 的接口，并负责从最终 `Request` 派生 covered components 后发送同一请求，但不能抵御同源 XSS 调用高层 Worker API 或从 origin-scoped IndexedDB 取得可 structured-clone 的 non-extractable `CryptoKey` handle。配置为 WASM 的 SDK 在 CSP/ABI/WebCrypto 故障时必须 fail-closed，不能在单次操作中透明切换实现；实现语言本身不改变 server-selected route profile。
+- WASM/glue/Worker 是公开静态资源，使用 content-hashed 原子发布和最小 CSP。生产只允许必要的 `wasm-unsafe-eval`，禁止以 `unsafe-eval`、`blob:` 或任意第三方 CDN 作为实现便利的替代；具体发布和边界见[浏览器 Rust/WASM 协议核心设计](10-rust-wasm-browser-design.md)。
 - SDK 不自动接受 discovery 下发的任意 issuer、算法、endpoint 或 CA；只能在可信 issuer 和本地 allowlist 内协商。
 - 回调、日志、异常和 trace 必须清理 cookie、Authorization、POTP、challenge、签名、seed 和密码。
 - 下游只接收稳定 subject/tenant/session/key/auth-level/policy claims，不透传原始证书、seed、签名或 roles 作为授权结论。

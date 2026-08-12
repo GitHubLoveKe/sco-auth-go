@@ -53,7 +53,7 @@
 
 | route profile | 典型范围 | 要求 |
 | --- | --- | --- |
-| `public-static` | `*.js`、`*.css`、`*.png`、字体和公开 favicon | 仅服务端 TLS；不要求 session、签名或 POTP，不从这些响应建立认证状态。 |
+| `public-static` | `*.js`、`*.css`、`*.wasm`、`*.png`、字体和公开 favicon | 仅服务端 TLS；不要求 session、签名或 POTP，不从这些响应建立认证状态。 |
 | `login-bootstrap` | 登录、匿名 login challenge、新 session seed 返回 | TLS + login challenge + P-256 key proof + primary identity；按策略再要求 user-POTP；没有既有 POTP 时不能自依赖。 |
 | `initial-enrollment` | 首个 application credential/CSR 登记 | primary identity + 一次性 enrollment transaction/invite/admin approval + 新 key PoP；不要求已有 credential。 |
 | `challenge-issue` | 已登录用户获取 request/step-up/rotation challenge | 有效 session + CSRF/Origin 校验 + 限流；不要求尚未签发的目标 challenge 或目标 POTP。 |
@@ -111,6 +111,14 @@ SDK 通过 callback/provider 接收一次性 primary authentication 结果，不
 - 外部 TLS/mTLS 可在 Nginx/APISIX 终止。网关使用 CAM trust bundle 做预检，再经内部 mTLS 和签名 envelope 把可信证书上下文及 rewrite 前请求摘要交给 SCO；SCO 做最终 credential、签名、POTP、session 校验。
 - SDK 负责生成新 key/CSR、按 CAM 证书有效期提前发起轮换；CAM 负责签发和撤销，SCO 负责绑定/激活和 session 影响，网关负责 trust/revocation feed 热更新。旧证书只允许受控的短暂 overlap。
 
+### 4.9 浏览器 Rust/WASM 协议核心
+
+- 浏览器 SDK 可采用 Rust 编译的 WebAssembly 承载确定性的 typed-field 编码、OCRA DataInput、RFC 9421 signature material 和 Structured Field 序列化；其目标是减少业务 JavaScript 直接拼接协议和提高静态逆向成本，不是把 WASM 描述成“加密后的秘密容器”。
+- WASM 不接收 POTP seed、P-256 private key、`CryptoKey`、cookie、session token 或密码。HMAC 和 ECDSA 一律由 WebCrypto 的 non-extractable key 执行；WASM 只处理公开协议字段、DataInput、短期 HMAC output 和 P1363 signature bytes。
+- 认证 Worker 应拥有最终受保护请求的冻结、proof 和发送过程，不向业务代码暴露任意 HMAC/sign/fetch 接口；这降低误用面，但同源 XSS 仍可能调用高层操作，不能视为隔离边界。
+- `.wasm`、glue 和 Worker 属于 content-hashed `public-static` 资源，必须使用严格 CSP、受控 `worker-src` 和 `wasm-unsafe-eval`，不得放宽到 `unsafe-eval`。加载、ABI 或 WebCrypto 异常时，`request-protected` 必须 fail-closed，禁止透明回退为纯 JavaScript 或弱 profile。
+- Rust/WASM 是浏览器适配器，不替代跨语言互操作：Go 与 Rust 必须作为独立协议实现通过相同测试向量，TypeScript/WebCrypto 负责验证浏览器集成边界。
+
 ## 5. 默认认证链路
 
 1. 客户端加载已登记 P-256 application key；首台设备先通过 primary identity 和一次性 enrollment transaction 登记新 key。需要 mTLS 的 native/service 另加载 CAM client certificate。
@@ -151,7 +159,8 @@ SDK 通过 callback/provider 接收一次性 primary authentication 结果，不
 - session namespace 与拆分 context store 的具体 schema、Redis/KMS 权限和原子 rotation 操作。
 - CAM certificate profile 的 SAN namespace、有效期和撤销最大陈旧时间；v1 使用独立 mTLS/application credential。
 - `IdentityProvider` 适配器的断言字段、链接/解绑和账号恢复责任。
+- 浏览器 Rust/WASM 的 ABI schema、Fetch `Request` 支持矩阵、CSRF token、Dedicated Worker/多标签页锁、页面与 Worker CSP、asset 发布、浏览器矩阵和 fail-closed 语义；明确同源 Worker/IndexedDB 不能隐藏 `CryptoKey` handle，独立 auth origin 需要单独 RPC/BFF profile。
 
 ## 7. 结论
 
-本轮方案可以进入协议冻结和原型阶段，但不能把“证书 + OTP + session”简单实现成几个可选 header。首版应优先实现 `initial-enrollment`、`login-bootstrap`、`challenge-issue`、`request-protected` 和 CAM-managed mTLS，先完成 OCRA/RFC 9421 向量、session/context 状态机、网关代理边界和浏览器 XSS/CSRF 评审，再扩展更多算法、浏览器 mTLS、HPKE 和高性能缓存模式。
+本轮方案可以进入协议冻结和原型阶段，但不能把“证书 + OTP + session”简单实现成几个可选 header。首版应优先实现 `initial-enrollment`、`login-bootstrap`、`challenge-issue`、`request-protected` 和 CAM-managed mTLS，先完成 Go/Rust OCRA/RFC 9421 向量、session/context 状态机、网关代理边界、浏览器 Rust/WASM/WebCrypto 原型和 XSS/CSRF 评审，再扩展更多算法、浏览器 mTLS、HPKE 和高性能缓存模式。

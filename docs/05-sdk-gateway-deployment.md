@@ -90,11 +90,21 @@ SDK 必须：
 
 ### 2.4 Session、seed 和 key 存储
 
-- Web：session 用同源 HttpOnly cookie；P-256 private key 和 POTP seed key 放 WebCrypto/受控 IndexedDB/worker。non-extractable 降低导出风险，但不能抵御同源 XSS 调用 key/cookie 发请求。
+- Web：session 用同源 HttpOnly cookie；P-256 private key 和 POTP seed key 放 WebCrypto/受控 IndexedDB/worker。non-extractable 降低导出风险，但 `CryptoKey` 可被 structured clone，同源 XSS 仍可能从 origin-scoped storage 取得 handle 并调用 key/cookie 发请求；Dedicated Worker 只是 SDK 工程边界。
 - Native：session token、P-256 key handle、mTLS key handle 和 POTP seed 放 Keychain/Keystore/硬件-backed store。
 - Service：优先 workload identity/KMS/HSM；短期 session 只放内存或受限 secret store。
 - 多进程应用定义 token update lock，避免并发 refresh 触发 reuse detection 误报。
 - SDK API 默认不返回 raw seed/private key 给业务代码；日志、异常和 telemetry 自动脱敏。
+
+### 2.5 浏览器 Rust/WASM 协议核心
+
+浏览器 TypeScript SDK 可以使用 Rust 编译的 WASM 处理 typed-field 编码、OCRA DataInput、RFC 9421 signature material 和 Structured Field 序列化。WASM 的作用是收敛协议实现、降低业务 JavaScript 直接篡改和静态阅读的便利性；它不是秘密容器，也不能阻止同源 XSS。
+
+浏览器建议通过 Dedicated Auth Worker 执行以下闭环：固定 issuer/route policy 上限，加载版本匹配的 WASM，从浏览器规范化后的最终 `Request` 派生 covered components，缓冲 body，使用 WebCrypto 计算 digest/HMAC/ECDSA，构造认证 headers，并以 `redirect: "error"` 发送最终请求。业务 SDK API 不提供任意 `sign()`、`hmac()`、认证 header 覆盖或任意 fetch 能力；这不构成对同源恶意脚本的访问控制。
+
+POTP seed 在 Worker 中直接导入 non-extractable HMAC `CryptoKey`，P-256 private key 也只以 WebCrypto handle 使用；二者都不传入 WASM。WASM 接收公开字段、32-byte content digest、OCRA DataInput、短期 HMAC output 或 64-byte P1363 signature，且必须做严格长度和 profile 校验。WASM、ABI、WebCrypto、challenge 或请求支持矩阵发生错误时，`request-protected` 立即 fail-closed，不允许生产 SDK 透明退回纯 TypeScript proof。
+
+详细的 Rust target、Worker API、CSP、静态资源和发布门禁见[浏览器 Rust/WASM 协议核心设计](10-rust-wasm-browser-design.md)。
 
 ## 3. 配置模型
 
@@ -176,7 +186,7 @@ apply_identity_context()
   -> strip client headers, inject allowlisted trusted headers
 ```
 
-适配器不能自行实现另一套 OCRA 或 RFC 9421 规则。Nginx、APISIX 和 Go/TypeScript SDK 必须共享同一组向量和拒绝向量。
+适配器不能自行实现另一套 OCRA 或 RFC 9421 规则。Nginx、APISIX、Go SDK 和 Rust/WASM + TypeScript/WebCrypto 浏览器 SDK 必须共享同一组向量和拒绝向量。
 
 ### 5.2 大请求体
 
@@ -188,13 +198,14 @@ apply_identity_context()
 - 持久库保存 credential、CAM metadata、policy、identity binding 和审计；seed ciphertext 由 KMS 保护并按最小权限访问。
 - CAM 独立高可用，CA key non-exportable；trust/revocation feed 版本化、签名并原子热更新。
 - 外部网关和 SCO 的内部链路使用 mTLS/service identity；未知内部状态统一 fail-closed。
+- 浏览器 WASM/glue/Worker 作为同一 content-hashed `public-static` 发布单元，`.wasm` 返回 `application/wasm` 和 immutable cache；HTML/asset manifest 采用短缓存或 `no-cache`，发布保留上一版本资源以避免版本混用。页面 CSP 使用最小 `wasm-unsafe-eval` 和 `worker-src 'self'`，Worker 脚本响应另带限制其 WASM/import/`connect-src` 的 CSP；均不启用 `unsafe-eval`。同源 manifest/hash 只解决缓存和版本一致性，不作为 origin 失陷后的完整性证明。
 - 备份覆盖 credential/revocation/policy/audit；恢复后不能重新接受已撤销或旧 generation token。
 - 指标覆盖 login、challenge issued/consumed/replay、P-256/POTP failure、session、context/user-POTP rotation、CAM/KMS/KV/IdP 延迟和 freshness。
 - 日志禁止 Authorization、cookie、seed、POTP、challenge 明文、签名、密码和完整敏感 body。
 
 ## 7. 发布门槛
 
-- 至少 Go SDK、TypeScript/WebCrypto SDK 和一个网关适配器完成互操作。
+- 至少 Go 协议实现、Rust/WASM 浏览器协议核心、TypeScript/WebCrypto 集成和一个网关适配器完成互操作。
 - RFC 9421 P-256、RFC 6287 OCRA DataInput、body digest、代理规范化和时钟边界都有正负向量。
 - 通过并发 challenge consume、session fixation、refresh reuse、context rotation/revocation 和故障注入测试。
 - 完成依赖审计、SBOM、密钥泄露扫描、日志脱敏检查、浏览器 XSS/CSRF 评审和外部安全测试。

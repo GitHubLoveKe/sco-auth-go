@@ -156,7 +156,7 @@ SCO 必须校验响应证书公钥与 CSR SPKI 一致、SAN/用途符合申请�
 
 ### 6.2 Web/非 mTLS 路由
 
-只验证服务端 TLS，不要求 client certificate。Gateway 根据 route authentication profile 将请求交给 SCO，使用 WebCrypto P-256 application credential、session、OCRA/POTP/challenge 等应用层证明；不能因为没有 client certificate 就伪装成 mTLS 通过。静态 `js/css/png` 等 `public-static` 路由不进入 POTP 验证。
+只验证服务端 TLS，不要求 client certificate。Gateway 根据 route authentication profile 将请求交给 SCO，使用 WebCrypto P-256 application credential、session、OCRA/POTP/challenge 等应用层证明；不能因为没有 client certificate 就伪装成 mTLS 通过。静态 `js/css/wasm/png` 等 `public-static` 路由不进入 POTP 验证。
 
 ## 7. Gateway 到 SCO 的可信证书上下文
 

@@ -71,7 +71,7 @@ external authorization / downstream API
 | Wire protocol | 尚未冻结 | 不能承诺跨语言兼容 |
 | OpenAPI/schema/code registry | 尚未生成 | 尚无机器可读契约 |
 | Go 服务和 SDK | 未实现 | 模块边界尚未经代码验证 |
-| TypeScript/WebCrypto SDK | 未实现 | 浏览器 seed 导入和代理边界尚未经验证 |
+| TypeScript/WebCrypto SDK 与 Rust/WASM 协议核心 | 未实现 | 浏览器 seed 导入、Worker/WebCrypto/WASM 边界和代理规范化尚未经验证 |
 | Gateway/CAM 适配 | 未实现 | 部署拓扑和请求规范化风险尚未经验证 |
 | 测试和基准 | 未实现 | 安全、性能和可用性结论均待实证 |
 
@@ -116,7 +116,7 @@ IdentityProvider、存储、KMS、Gateway 和 CAM 都可以通过契约接入。
 
 ### 4.1 MVP 横向范围过大
 
-评审前的 P1 同时覆盖认证服务、User-POTP、CAM、mTLS、Nginx、APISIX、Go SDK、TypeScript SDK、多个存储和完整安全验证。任何单项都包含独立状态机和故障边界，同时推进会导致协议问题只能在集成末期暴露。
+评审前的 P1 同时覆盖认证服务、User-POTP、CAM、mTLS、Nginx、APISIX、Go SDK、Rust/WASM + TypeScript/WebCrypto SDK、多个存储和完整安全验证。任何单项都包含独立状态机和故障边界，同时推进会导致协议问题只能在集成末期暴露。
 
 **建议**：先完成单一纵向闭环：
 
@@ -129,7 +129,7 @@ test IdentityProvider
   -> logout/revoke
 ```
 
-该闭环只需要一个 Auth Service、内存测试适配器、Go 协议实现和一个 TypeScript/WebCrypto 互操作客户端。User-POTP、真实 CAM 和第二个 Gateway 不应阻塞该闭环。
+该闭环只需要一个 Auth Service、内存测试适配器、Go 协议实现、Rust/WASM + TypeScript/WebCrypto 互操作客户端。User-POTP、真实 CAM 和第二个 Gateway 不应阻塞该闭环。
 
 ### 4.2 双 proof 的独立收益需要量化
 
@@ -159,12 +159,12 @@ challenge 预取、批量签发或短期本地缓存只能在不改变请求绑�
 
 **建议**：在开发业务模块前完成：
 
-- 独立的 Go 和 TypeScript 原始字节实现。
+- 独立的 Go 和 Rust 原始字节实现，以及 TypeScript/WebCrypto 的浏览器集成验证。
 - 正向、负向和边界 test vectors。
 - `t=0`、Q padding、大小端、base64url 和时间边界测试。
 - 版本化 conformance runner，供 SDK 和 Gateway 复用。
 
-如果两套独立实现无法稳定互验，不应冻结该 profile。
+如果 Go 与 Rust 两套独立实现无法稳定互验，不应冻结该 profile。
 
 ### 4.5 User-POTP 不应成为核心 MVP 前置项
 
@@ -284,7 +284,7 @@ SCO 的自定义 wire profile、每请求 challenge 和可信 Gateway 拓扑决�
 ### 阶段 B：协议内核
 
 - 冻结安全参数表、OCRA profile 和 RFC 9421 profile。
-- 完成 Go/TypeScript 独立实现和跨语言正负向向量。
+- 完成 Go/Rust 独立实现和跨语言正负向向量，并完成 TypeScript/WebCrypto + WASM 浏览器集成验证。
 - 生成 OpenAPI、JSON schema、状态码 registry 和 conformance runner。
 
 ### 阶段 C：最小纵向闭环
@@ -297,7 +297,7 @@ SCO 的自定义 wire profile、每请求 challenge 和可信 Gateway 拓扑决�
 ### 阶段 D：生产参考实现
 
 - 接入 Redis、KMS、持久库和一个参考 Gateway。
-- 完成 Go SDK 和 TypeScript/WebCrypto SDK 的最小生产流程。
+- 完成 Go SDK 和 Rust/WASM + TypeScript/WebCrypto SDK 的最小生产流程。
 - 完成日志脱敏、审计、指标、SLO、部署和事件响应文档。
 
 ### 阶段 E：可选增强
@@ -311,7 +311,7 @@ SCO 的自定义 wire profile、每请求 challenge 和可信 Gateway 拓扑决�
 
 ### 9.1 进入核心服务实现前
 
-- Go 和 TypeScript 对同一 OCRA/P-256/Content-Digest 向量结果一致。
+- Go 和 Rust 对同一 OCRA、signature base/P1363 解析和 Content-Digest 向量结果一致，TypeScript/WebCrypto + WASM 浏览器集成通过同一向量；ECDSA 随机签名只要求各自验签通过，不要求签名字节相等。
 - 代理 rewrite、重复 header、query、压缩和 body 规则已经冻结。
 - Session、Challenge、Credential 和 DynamicTokenContext 状态机有 schema 和原子操作定义。
 - 浏览器 seed provision 原型已经明确可保护范围和 XSS 剩余风险。

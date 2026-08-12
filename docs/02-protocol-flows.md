@@ -8,7 +8,7 @@
 - 用户二次认证使用独立 `SCO-USER-OCRA/1`，不复用设备 seed 或状态。
 - HTTP 规范化和 body digest 必须按实际接收请求计算；不能信任客户端提交的 canonical string 或身份头。
 - 认证成功不等于授权成功。SCO 输出 authentication context，资源授权由网关、业务服务或独立 PDP 决定。
-- 静态 `js/css/png` 等 `public-static` 资源不带 POTP；受保护 `/api/**`、`/auth/**`、`/iam/**` 默认按 `request-protected` 执行，bootstrap 接口按专门 profile 处理。
+- 静态 `js/css/wasm/png` 等 `public-static` 资源不带 POTP；受保护 `/api/**`、`/auth/**`、`/iam/**` 默认按 `request-protected` 执行，bootstrap 接口按专门 profile 处理。
 
 ## 2. 版本、编码和算法
 
@@ -33,7 +33,7 @@ RFC 6287 是 OCRA 的计算规范，不是 HTTP 认证规范。SCO profile 必�
 
 | profile | 典型路由 | 要求 |
 | --- | --- | --- |
-| `public-static` | `*.js`、`*.css`、`*.png`、字体、公开 favicon | 仅 TLS；不要求 session、签名或 POTP，允许公共缓存。 |
+| `public-static` | `*.js`、`*.css`、`*.wasm`、`*.png`、字体、公开 favicon | 仅 TLS；不要求 session、签名或 POTP，允许公共缓存。 |
 | `login-bootstrap` | login challenge、login、新 session seed 返回 | TLS、login challenge、P-256 key proof、primary identity；按策略可要求 user-POTP。 |
 | `initial-enrollment` | 首个 application credential/CSR | primary identity + 一次性 enrollment transaction/invite/admin approval + 新 key PoP。 |
 | `challenge-issue` | 获取 request/step-up/rotation challenge | 有效 session + CSRF/Origin + 限流；不要求目标 challenge/POTP。 |
@@ -42,6 +42,8 @@ RFC 6287 是 OCRA 的计算规范，不是 HTTP 认证规范。SCO profile 必�
 | `mtls-request-protected` | 服务间/企业设备/管理入口 | `request-protected` + CAM mTLS、trust/revocation 检查。 |
 
 profile 由服务端依据 route、tenant、audience 和 auth policy version 选择，客户端不能通过缺少头部协商降级。challenge 响应返回选定 profile/version，客户端只能回显并签名。`/auth` 目录下的 challenge、initial enrollment、login、seed confirm 和 recovery 使用专门 profile；没有 credential/seed/challenge 的 bootstrap 阶段不能要求尚未建立的 proof。
+
+浏览器 Rust/WASM、其 glue 与认证 Worker 为 `public-static` 启动资源，可使用 content-hashed 公共缓存，但不建立认证状态、不接受认证头作为策略输入。WASM 只协助客户端构造确定性协议材料；Gateway/SCO Auth 必须继续从实际请求重算所有 covered components，并拒绝加载或 ABI 失败时客户端试图使用的弱化 proof。
 
 ## 4. HTTP Message Signature Profile
 

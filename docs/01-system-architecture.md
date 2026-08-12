@@ -18,6 +18,7 @@ SCO 是面向 API、客户端 SDK 和网关的认证组件，负责证明“谁�
 | seed | 每个新 session 的 login transaction 响应逻辑一次下发；32 bytes；KMS envelope encryption |
 | seed 粒度 | 每个登录 session 一个 POTP context；rotation 产生新 generation |
 | session | 浏览器 `Secure; HttpOnly` opaque cookie；native/service 使用安全存储 bearer |
+| 浏览器协议核心 | Rust/WASM 仅处理确定性协议编码和输入校验；HMAC/P-256 key 保持在 WebCrypto non-extractable `CryptoKey` |
 | user factor | 独立 `SCO-USER-OCRA/1` 长字符串 challenge-response，不使用 6/8 位 TOTP |
 | 失败策略 | session/KMS/credential/IdP/policy 等依赖无法验证时受保护路由 fail-closed |
 
@@ -25,7 +26,7 @@ SCO 是面向 API、客户端 SDK 和网关的认证组件，负责证明“谁�
 
 | profile | 用途 | 认证要求 |
 | --- | --- | --- |
-| `public-static` | `js/css/png`、字体、favicon 等公开内容 | 仅 TLS，无 session/POTP/应用签名 |
+| `public-static` | `js/css/wasm/png`、字体、favicon 等公开内容 | 仅 TLS，无 session/POTP/应用签名 |
 | `login-bootstrap` | 登录、新 session seed provision 和恢复入口 | login challenge + P-256 key proof + primary identity；按策略 user-POTP |
 | `initial-enrollment` | 首个 application credential/CSR | primary identity + enrollment transaction/invite/admin approval + 新 key PoP |
 | `challenge-issue` | 获取 request/step-up/rotation challenge | session + CSRF/Origin + 限流；不要求目标 challenge/POTP |
@@ -97,6 +98,7 @@ SCO 维护 `signing_credential -> mtls_credential -> subject/device` 绑定和�
 - 在每个新 session 的 login transaction 响应中接收 seed，写入 WebCrypto、Keychain、Keystore、TPM 或 KMS-backed store，并完成 seed-confirm。
 - 处理 session cookie/bearer、refresh、logout、rotation 和安全重试；未知提交结果不盲目重放非幂等请求。
 - 通过 `IdentityProvider`/credential callback 接收一次性认证输入，不长期保存密码。
+- 浏览器实现可使用 Rust/WASM 处理协议字节编码，并由 Dedicated Auth Worker 管理冻结请求、WASM 调用和 WebCrypto 操作；seed/private key 不进入 WASM 或业务 UI。
 
 ### 3.2 SCO Auth Service
 
@@ -131,7 +133,7 @@ SCO 维护 `signing_credential -> mtls_credential -> subject/device` 绑定和�
 
 ### 4.1 客户端到边缘
 
-TLS 保护传输。浏览器通过同源 Gateway/BFF 访问 auth、API 和 IAM，session cookie 不跨 host。WebCrypto non-extractable key 只能降低导出风险，同源 XSS 仍可能调用签名/HMAC 并携带 HttpOnly cookie；必须配合隔离 auth 代码、CSP、Trusted Types、严格依赖治理、CSRF 和 CORS。真正高保证设备后续采用 WebAuthn/passkey/硬件 attestation profile。
+TLS 保护传输。浏览器通过同源 Gateway/BFF 访问 auth、API 和 IAM，session cookie 不跨 host。WebCrypto non-extractable key 只能降低导出风险，同源 XSS 仍可能调用签名/HMAC 并携带 HttpOnly cookie；Rust/WASM 和 Dedicated Worker 同样不能改变这一事实。必须配合隔离 auth 代码、CSP、Trusted Types、严格依赖治理、CSRF 和 CORS。真正高保证设备后续采用 WebAuthn/passkey/硬件 attestation profile。
 
 ### 4.2 边缘到 SCO
 

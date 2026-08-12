@@ -62,7 +62,7 @@ X-Request-Id: <caller-request-id>
 
 ## 2. Route profile 与公共接口
 
-静态前端资源（例如 `js`、`css`、`png`、字体）使用 `public-static`，不要求 session、签名或 POTP，并可以按缓存策略公开缓存。受保护的 `/api/**`、`/auth/**`、`/iam/**` 默认使用 `request-protected`；challenge 发放、initial enrollment、登录、新 session seed 下发和恢复使用专门 bootstrap profile。低风险 `signed-only` 只能由服务端 policy 显式配置，客户端不能通过缺少 POTP 头部自行降级。
+静态前端资源（例如 `js`、`css`、`wasm`、`png`、字体）使用 `public-static`，不要求 session、签名或 POTP，并可以按缓存策略公开缓存。受保护的 `/api/**`、`/auth/**`、`/iam/**` 默认使用 `request-protected`；challenge 发放、initial enrollment、登录、新 session seed 下发和恢复使用专门 bootstrap profile。低风险 `signed-only` 只能由服务端 policy 显式配置，客户端不能通过缺少 POTP 头部自行降级。
 
 | 方法 | 路径 | 作用 | 认证 |
 | --- | --- | --- | --- |
